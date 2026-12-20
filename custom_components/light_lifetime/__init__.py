@@ -17,10 +17,22 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.helpers.typing import ConfigType
 
-from .const import DOMAIN, SERVICE_BACKFILL, SERVICE_RESET, SERVICE_SET_VALUES
+from .const import (
+    DOMAIN,
+    MERGE_ADD,
+    MERGE_REPLACE,
+    SERVICE_BACKFILL,
+    SERVICE_LIST_BACKUPS,
+    SERVICE_LIST_RECORDS,
+    SERVICE_RESET,
+    SERVICE_RESTORE_BACKUP,
+    SERVICE_SET_VALUES,
+    SERVICE_TRANSFER_HISTORY,
+)
 from .tracker import LightLifetimeTracker
 
 LIGHT_DOMAIN = "light"
+SWITCH_DOMAIN = "switch"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,10 +40,13 @@ PLATFORMS: list[Platform] = [Platform.SENSOR]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
-# Every one of these actions addresses lights, so the domain is part of the
-# contract rather than a UI nicety -- the selectors in services.yaml only
-# constrain the picker, not a call made from an automation or the API.
-_ENTITY_SELECTOR = vol.All(cv.ensure_list, [cv.entity_domain(LIGHT_DOMAIN)])
+# Every one of these actions addresses lights (or switches opted in as
+# lights), so the domain is part of the contract rather than a UI nicety --
+# the selectors in services.yaml only constrain the picker, not a call made
+# from an automation or the API. Whether a given switch is opted in is checked
+# when the call runs, against the options.
+_DOMAINS = [LIGHT_DOMAIN, SWITCH_DOMAIN]
+_ENTITY_SELECTOR = vol.All(cv.ensure_list, [cv.entity_domain(_DOMAINS)])
 
 RESET_SCHEMA = vol.Schema({vol.Required(ATTR_ENTITY_ID): _ENTITY_SELECTOR})
 
@@ -53,6 +68,19 @@ SET_VALUES_SCHEMA = vol.Schema(
         vol.Optional("first_seen"): cv.datetime,
     }
 )
+
+TRANSFER_SCHEMA = vol.Schema(
+    {
+        # Any entity_id with a ledger record: the source is usually a light
+        # that no longer exists, so it cannot be checked against Home
+        # Assistant -- only against the ledger.
+        vol.Required("from_entity_id"): cv.entity_id,
+        vol.Required("to_entity_id"): cv.entity_domain(_DOMAINS),
+        vol.Optional("mode", default=MERGE_ADD): vol.In([MERGE_ADD, MERGE_REPLACE]),
+    }
+)
+
+RESTORE_SCHEMA = vol.Schema({vol.Required("backup_id"): cv.string})
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -82,6 +110,19 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 translation_domain=DOMAIN,
                 translation_key="unknown_entity",
                 translation_placeholders={"entity_id": ", ".join(sorted(unknown))},
+            )
+        # A switch is only a light here once it has been opted in.
+        not_included = [
+            entity_id
+            for entity_id in entity_ids
+            if entity_id.startswith(f"{SWITCH_DOMAIN}.")
+            and not any(t.should_track(entity_id) for t in _trackers())
+        ]
+        if not_included:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="switch_not_included",
+                translation_placeholders={"entity_id": ", ".join(sorted(not_included))},
             )
         return entity_ids
 
@@ -122,8 +163,89 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             "entities": totals,
         }
 
+    async def _handle_transfer(call: ServiceCall) -> ServiceResponse:
+        source = call.data["from_entity_id"]
+        target = call.data["to_entity_id"]
+        if source == target:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="same_entity"
+            )
+        trackers = [t for t in _trackers() if t.has_record(source)]
+        if not trackers:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="no_record",
+                translation_placeholders={"entity_id": source},
+            )
+        if not any(t.should_track(target) for t in trackers):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="target_not_tracked",
+                translation_placeholders={"entity_id": target},
+            )
+        result: dict[str, object] = {}
+        for tracker in trackers:
+            tracker.merge(source, target, call.data["mode"])
+            result = tracker.describe(target)
+        return result
+
+    async def _handle_list_records(call: ServiceCall) -> ServiceResponse:
+        records: list[object] = []
+        archived: list[object] = []
+        for tracker in _trackers():
+            listing = tracker.list_records()
+            records += listing["records"]
+            archived += listing["archived"]
+        return {"records": records, "archived": archived}
+
+    async def _handle_list_backups(call: ServiceCall) -> ServiceResponse:
+        backups: list[object] = []
+        for tracker in _trackers():
+            backups += tracker.backups.summaries()
+        return {"backups": backups}
+
+    async def _handle_restore(call: ServiceCall) -> None:
+        backup_id = call.data["backup_id"]
+        restored = False
+        for entry_id, tracker in list(hass.data.get(DOMAIN, {}).items()):
+            try:
+                await tracker.async_restore(backup_id)
+            except KeyError:
+                continue
+            restored = True
+            # Sensors are rebuilt from the restored ledger.
+            hass.config_entries.async_schedule_reload(entry_id)
+        if not restored:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="unknown_backup",
+                translation_placeholders={"backup_id": backup_id},
+            )
+
     hass.services.async_register(
         DOMAIN, SERVICE_RESET, _handle_reset, schema=RESET_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_TRANSFER_HISTORY,
+        _handle_transfer,
+        schema=TRANSFER_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_LIST_RECORDS,
+        _handle_list_records,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_LIST_BACKUPS,
+        _handle_list_backups,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_RESTORE_BACKUP, _handle_restore, schema=RESTORE_SCHEMA
     )
     hass.services.async_register(
         DOMAIN,

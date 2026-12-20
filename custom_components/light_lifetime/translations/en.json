@@ -19,14 +19,18 @@
           "exclude_aggregates": "Exclude groups and rooms",
           "sensors": "Sensors for each light",
           "summary_sensors": "Overall light sensors",
-          "count_downtime": "Count Home Assistant downtime as on-time"
+          "count_downtime": "Count Home Assistant downtime as on-time",
+          "included_switches": "Switches to track as lights",
+          "auto_inherit": "Carry history over to replacement entities"
         },
         "data_description": {
           "excluded_entities": "These lights will not be tracked.",
           "exclude_aggregates": "Skip light entities that represent a group of other lights, such as Hue rooms and zones, which would otherwise double-count their members.",
           "count_downtime": "When Home Assistant is offline, assume lights that were on stayed on. Leave this off to count only time Home Assistant actually observed.",
           "sensors": "Which statistics get a sensor on every tracked light. Unticking one removes its sensors; the underlying counters keep running, so re-ticking it later brings the values back.",
-          "summary_sensors": "Create four sensors totalling all tracked lights: total hours, lights tracked, lights on now, and total dropouts. Required by the prebuilt example dashboard."
+          "summary_sensors": "Create four sensors totalling all tracked lights: total hours, lights tracked, lights on now, and total dropouts. Required by the prebuilt example dashboard.",
+          "included_switches": "Switches are never tracked unless picked here, in either mode. Use it for smart plugs that drive a lamp, so a bulb that moved from a light entity to a switch keeps its history.",
+          "auto_inherit": "When a light is removed and a new entity appears on the same physical device (same Zigbee IEEE address or device), add the old history to the new entity automatically. A backup is taken first and a notification says what moved."
         },
         "sections": {
           "brand_filter": {
@@ -45,13 +49,17 @@
           "included_entities": "Lights to track",
           "sensors": "Sensors for each light",
           "summary_sensors": "Overall light sensors",
-          "count_downtime": "Count Home Assistant downtime as on-time"
+          "count_downtime": "Count Home Assistant downtime as on-time",
+          "included_switches": "Switches to track as lights",
+          "auto_inherit": "Carry history over to replacement entities"
         },
         "data_description": {
           "included_entities": "Only these lights will be tracked.",
           "count_downtime": "When Home Assistant is offline, assume lights that were on stayed on. Leave this off to count only time Home Assistant actually observed.",
           "sensors": "Which statistics get a sensor on every tracked light. Unticking one removes its sensors; the underlying counters keep running, so re-ticking it later brings the values back.",
-          "summary_sensors": "Create four sensors totalling all tracked lights: total hours, lights tracked, lights on now, and total dropouts. Required by the prebuilt example dashboard."
+          "summary_sensors": "Create four sensors totalling all tracked lights: total hours, lights tracked, lights on now, and total dropouts. Required by the prebuilt example dashboard.",
+          "included_switches": "Switches are never tracked unless picked here, in either mode. Use it for smart plugs that drive a lamp, so a bulb that moved from a light entity to a switch keeps its history.",
+          "auto_inherit": "When a light is removed and a new entity appears on the same physical device (same Zigbee IEEE address or device), add the old history to the new entity automatically. A backup is taken first and a notification says what moved."
         }
       }
     },
@@ -62,16 +70,6 @@
   },
   "options": {
     "step": {
-      "init": {
-        "title": "Light Lifetime options",
-        "description": "Track lifetime on-hours, dropouts and age for every light.",
-        "data": {
-          "mode": "Which lights to track"
-        },
-        "data_description": {
-          "mode": "Track every light and opt individual ones out, or opt in by picking lights yourself."
-        }
-      },
       "all": {
         "title": "Tracking all lights",
         "description": "These lights are tracked automatically, including ones you pair later.",
@@ -80,14 +78,18 @@
           "exclude_aggregates": "Exclude groups and rooms",
           "sensors": "Sensors for each light",
           "summary_sensors": "Overall light sensors",
-          "count_downtime": "Count Home Assistant downtime as on-time"
+          "count_downtime": "Count Home Assistant downtime as on-time",
+          "included_switches": "Switches to track as lights",
+          "auto_inherit": "Carry history over to replacement entities"
         },
         "data_description": {
           "excluded_entities": "These lights will not be tracked.",
           "exclude_aggregates": "Skip light entities that represent a group of other lights, such as Hue rooms and zones, which would otherwise double-count their members.",
           "count_downtime": "When Home Assistant is offline, assume lights that were on stayed on. Leave this off to count only time Home Assistant actually observed.",
           "sensors": "Which statistics get a sensor on every tracked light. Unticking one removes its sensors; the underlying counters keep running, so re-ticking it later brings the values back.",
-          "summary_sensors": "Create four sensors totalling all tracked lights: total hours, lights tracked, lights on now, and total dropouts. Required by the prebuilt example dashboard."
+          "summary_sensors": "Create four sensors totalling all tracked lights: total hours, lights tracked, lights on now, and total dropouts. Required by the prebuilt example dashboard.",
+          "included_switches": "Switches are never tracked unless picked here, in either mode. Use it for smart plugs that drive a lamp, so a bulb that moved from a light entity to a switch keeps its history.",
+          "auto_inherit": "When a light is removed and a new entity appears on the same physical device (same Zigbee IEEE address or device), add the old history to the new entity automatically. A backup is taken first and a notification says what moved."
         },
         "sections": {
           "brand_filter": {
@@ -106,15 +108,85 @@
           "included_entities": "Lights to track",
           "sensors": "Sensors for each light",
           "summary_sensors": "Overall light sensors",
-          "count_downtime": "Count Home Assistant downtime as on-time"
+          "count_downtime": "Count Home Assistant downtime as on-time",
+          "included_switches": "Switches to track as lights",
+          "auto_inherit": "Carry history over to replacement entities"
         },
         "data_description": {
           "included_entities": "Only these lights will be tracked.",
           "count_downtime": "When Home Assistant is offline, assume lights that were on stayed on. Leave this off to count only time Home Assistant actually observed.",
           "sensors": "Which statistics get a sensor on every tracked light. Unticking one removes its sensors; the underlying counters keep running, so re-ticking it later brings the values back.",
-          "summary_sensors": "Create four sensors totalling all tracked lights: total hours, lights tracked, lights on now, and total dropouts. Required by the prebuilt example dashboard."
+          "summary_sensors": "Create four sensors totalling all tracked lights: total hours, lights tracked, lights on now, and total dropouts. Required by the prebuilt example dashboard.",
+          "included_switches": "Switches are never tracked unless picked here, in either mode. Use it for smart plugs that drive a lamp, so a bulb that moved from a light entity to a switch keeps its history.",
+          "auto_inherit": "When a light is removed and a new entity appears on the same physical device (same Zigbee IEEE address or device), add the old history to the new entity automatically. A backup is taken first and a notification says what moved."
+        }
+      },
+      "init": {
+        "title": "Light Lifetime options",
+        "menu_options": {
+          "settings": "Tracking settings",
+          "transfer": "Carry history from one light to another",
+          "restore": "Restore a ledger backup"
+        }
+      },
+      "settings": {
+        "title": "Light Lifetime options",
+        "description": "Track lifetime on-hours, dropouts and age for every light.",
+        "data": {
+          "mode": "Which lights to track"
+        },
+        "data_description": {
+          "mode": "Track every light and opt individual ones out, or opt in by picking lights yourself."
+        }
+      },
+      "transfer": {
+        "title": "Carry history over",
+        "description": "Move a bulb's lifetime history onto another light, for example after re-pairing it under a new entity. Lights listed as removed no longer exist in Home Assistant ({dead} of them); their history is kept until you move it. Nothing is lost: the source record is archived and a backup is taken first.",
+        "data": {
+          "from_entity_id": "From",
+          "to_entity_id": "To",
+          "mode": "How"
+        },
+        "data_description": {
+          "from_entity_id": "The record to take history from. Removed lights are listed first.",
+          "to_entity_id": "A tracked light, or a switch picked under Switches to track as lights.",
+          "mode": "Add sums both histories and keeps the earliest first-seen date. Replace makes the target's history the source's, archiving what the target had."
+        }
+      },
+      "transfer_confirm": {
+        "title": "Confirm the transfer",
+        "description": "{source}: {source_summary}\n{target}: {target_summary}\n\nMode: {mode}. {source} will be archived after its history is moved to {target}. A backup is taken first, so this can be undone with Restore a ledger backup.",
+        "data": {
+          "confirm": "Yes, carry the history over"
+        }
+      },
+      "restore": {
+        "title": "Restore a ledger backup",
+        "description": "Backups are taken before every merge, transfer, reset and overwrite, and once a day. The newest 10 are kept.",
+        "data": {
+          "backup_id": "Backup"
+        }
+      },
+      "restore_confirm": {
+        "title": "Confirm the restore",
+        "description": "The ledger will be replaced by the backup and Light Lifetime reloads. The current ledger is backed up first, so this can be undone too.",
+        "data": {
+          "confirm": "Yes, restore this backup"
         }
       }
+    },
+    "error": {
+      "same_entity": "Pick two different entities.",
+      "no_record": "That entity has no lifetime history.",
+      "target_not_tracked": "That entity is not tracked. Track it first (for a switch, add it under Switches to track as lights).",
+      "confirm_required": "Tick the box to confirm."
+    },
+    "abort": {
+      "not_loaded": "Light Lifetime is not running. Enable it and try again.",
+      "no_records": "There is no lifetime history yet.",
+      "no_backups": "There are no backups yet.",
+      "transfer_done": "History moved from {source} to {target}.",
+      "restored": "Backup restored. Light Lifetime is reloading."
     }
   },
   "entity": {
@@ -197,6 +269,42 @@
           "description": "Replace existing counters."
         }
       }
+    },
+    "transfer_history": {
+      "name": "Transfer history",
+      "description": "Carry a light's lifetime history onto another light or opted-in switch. Works for lights that no longer exist. The source record is archived, not deleted, and a backup is taken first.",
+      "fields": {
+        "from_entity_id": {
+          "name": "From",
+          "description": "The entity_id whose history to move. It may no longer exist in Home Assistant."
+        },
+        "to_entity_id": {
+          "name": "To",
+          "description": "The tracked light or switch to receive the history."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "add sums both histories; replace overwrites the target's (its old history is archived)."
+        }
+      }
+    },
+    "list_records": {
+      "name": "List records",
+      "description": "Return every ledger record, live or removed, and the archive of merged records."
+    },
+    "list_backups": {
+      "name": "List backups",
+      "description": "Return the ledger backups that can be restored."
+    },
+    "restore_backup": {
+      "name": "Restore backup",
+      "description": "Replace the ledger with a backup and reload. The current ledger is backed up first.",
+      "fields": {
+        "backup_id": {
+          "name": "Backup id",
+          "description": "An id from list_backups."
+        }
+      }
     }
   },
   "selector": {
@@ -215,11 +323,32 @@
         "first_seen": "First seen",
         "age": "Age"
       }
+    },
+    "merge_mode": {
+      "options": {
+        "add": "Add to the target's history",
+        "replace": "Replace the target's history"
+      }
     }
   },
   "exceptions": {
     "unknown_entity": {
       "message": "Home Assistant has no light called {entity_id}."
+    },
+    "switch_not_included": {
+      "message": "{entity_id} is a switch that is not tracked. Add it under Switches to track as lights in the Light Lifetime options first."
+    },
+    "same_entity": {
+      "message": "The source and target are the same entity."
+    },
+    "no_record": {
+      "message": "Light Lifetime has no history for {entity_id}."
+    },
+    "target_not_tracked": {
+      "message": "{entity_id} is not tracked by Light Lifetime, so it cannot receive history."
+    },
+    "unknown_backup": {
+      "message": "There is no ledger backup with id {backup_id}."
     }
   }
 }

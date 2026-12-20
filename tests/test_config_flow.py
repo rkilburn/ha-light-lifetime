@@ -151,6 +151,11 @@ async def test_options_flow_prefills_and_updates(hass: HomeAssistant) -> None:
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["step_id"] == "init"
+    assert result["type"] == "menu"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
+    assert result["step_id"] == "settings"
 
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {CONF_MODE: MODE_ALL}
@@ -229,6 +234,9 @@ async def test_sensor_picker_prefills_from_current_options(
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
+    result = await hass.config_entries.options.async_configure(
         result["flow_id"], {CONF_MODE: MODE_ALL}
     )
 
@@ -281,6 +289,9 @@ async def test_switching_modes_keeps_the_other_mode_settings(
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
+    result = await hass.config_entries.options.async_configure(
         result["flow_id"], {CONF_MODE: MODE_SELECTED}
     )
     await hass.config_entries.options.async_configure(
@@ -300,6 +311,9 @@ async def test_switching_modes_keeps_the_other_mode_settings(
 
     # ...and they are offered back, still filled in, on the way to "all".
     result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {CONF_MODE: MODE_ALL}
     )
@@ -327,6 +341,9 @@ async def test_clearing_a_field_in_its_own_mode_still_clears_it(
     await hass.async_block_till_done()
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {CONF_MODE: MODE_ALL}
     )

@@ -359,9 +359,16 @@ async def test_services_reject_entities_that_are_not_lights(
     """
     _, tracker = await _setup(hass)
 
-    with pytest.raises(vol.Invalid):
+    # Switches are accepted by the schema but only once opted in.
+    hass.states.async_set("switch.not_a_light", "off")
+    with pytest.raises(ServiceValidationError):
         await hass.services.async_call(
             DOMAIN, SERVICE_RESET, {ATTR_ENTITY_ID: ["switch.not_a_light"]},
+            blocking=True,
+        )
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(
+            DOMAIN, SERVICE_RESET, {ATTR_ENTITY_ID: ["sensor.not_a_light"]},
             blocking=True,
         )
     with pytest.raises(vol.Invalid):

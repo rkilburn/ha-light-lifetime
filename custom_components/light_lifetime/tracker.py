@@ -8,6 +8,7 @@ and is entirely independent of the recorder, so counters are unaffected by
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -21,8 +22,9 @@ from homeassistant.const import (
 )
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.components import persistent_notification
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -30,30 +32,46 @@ from homeassistant.util import dt as dt_util
 from .const import (
     AGGREGATE_MODELS,
     AGGREGATE_PLATFORMS,
+    ATTR_DEVICE_ID,
     ATTR_DROPOUTS,
     ATTR_FIRST_SEEN,
     ATTR_FIRST_SEEN_SOURCE,
+    ATTR_IEEE,
+    ATTR_LEDGER_ID,
+    ATTR_MERGED_FROM,
     ATTR_ON_SECONDS,
     ATTR_ON_SINCE,
+    ATTR_PREVIOUS_IDS,
+    ATTR_REGISTRY_ID,
     ATTR_TRACKED_SINCE,
     ATTR_TURN_OFF_COUNT,
     ATTR_TURN_ON_COUNT,
+    BACKUP_DAILY_SECONDS,
+    CONF_AUTO_INHERIT,
     CONF_COUNT_DOWNTIME,
     CONF_EXCLUDE_AGGREGATES,
     CONF_EXCLUDED_ENTITIES,
     CONF_INCLUDED_ENTITIES,
+    CONF_INCLUDED_SWITCHES,
     CONF_MANUFACTURERS,
     CONF_MODE,
+    COUNTER_KEYS,
+    DOMAIN,
+    DEFAULT_AUTO_INHERIT,
     DEFAULT_COUNT_DOWNTIME,
     DEFAULT_EXCLUDE_AGGREGATES,
     DEFAULT_MODE,
     EPOCH_SENTINEL_YEAR,
     HEARTBEAT_INTERVAL,
+    MERGE_ADD,
+    MERGE_REPLACE,
     MODE_SELECTED,
     SAVE_DELAY,
     SIGNAL_NEW_ENTITY,
     SIGNAL_REFRESH,
+    SIGNAL_REMOVED,
     SIGNAL_RENAMED,
+    SIGNAL_SOURCE_CHANGED,
     SIGNAL_UPDATED,
     SOURCE_MANUAL,
     SOURCE_REGISTRY,
@@ -61,10 +79,21 @@ from .const import (
     STORAGE_KEY,
     STORAGE_VERSION,
 )
+from .backup import LedgerBackups
+from .identity import ieee_for_deleted_entity, ieee_for_entity
 
 _LOGGER = logging.getLogger(__name__)
 
-LIGHT_PREFIX = "light."
+LIGHT_DOMAIN = "light"
+SWITCH_DOMAIN = "switch"
+TRACKED_DOMAINS = (LIGHT_DOMAIN, SWITCH_DOMAIN)
+# A successor must have been registered at least this long after its
+# predecessor. Channels of one multi-endpoint device are registered together
+# at pairing; a replacement bulb is registered when it is paired, much later.
+SUCCESSOR_MIN_GAP = timedelta(minutes=10)
+# Fresh records are seeded from the recorder once it has committed the state
+# that created them.
+AUTO_BACKFILL_DELAY = 30
 
 
 class ReplayResult(NamedTuple):
@@ -86,6 +115,54 @@ def _parse(value: Any) -> datetime | None:
     return dt_util.parse_datetime(str(value))
 
 
+def _is_empty(record: dict[str, Any]) -> bool:
+    """No history worth keeping: nothing counted and nothing running."""
+    return not record.get(ATTR_ON_SINCE) and all(
+        not (record.get(key) or 0) for key in COUNTER_KEYS
+    )
+
+
+def _remember_previous(record: dict[str, Any], entity_id: str) -> None:
+    previous = record.setdefault(ATTR_PREVIOUS_IDS, [])
+    if entity_id not in previous:
+        previous.append(entity_id)
+
+
+def _merge_dates(primary: dict[str, Any], secondary: dict[str, Any]) -> None:
+    """Keep the earliest evidence of the bulb's existence.
+
+    first_seen is the earliest date either record can vouch for. If either
+    record was already being tracked before that date, the date cannot be the
+    bulb's real first connection -- a replacement entity's registry
+    ``created_at`` is the usual culprit -- so it is reported as unknown rather
+    than as a confidently wrong, too-recent age.
+    """
+    dated = [
+        (when, record.get(ATTR_FIRST_SEEN_SOURCE, SOURCE_UNKNOWN))
+        for record in (primary, secondary)
+        if (when := _parse(record.get(ATTR_FIRST_SEEN))) is not None
+    ]
+    tracked = [
+        when
+        for record in (primary, secondary)
+        if (when := _parse(record.get(ATTR_TRACKED_SINCE))) is not None
+    ]
+    earliest_tracked = min(tracked) if tracked else None
+    if earliest_tracked is not None:
+        primary[ATTR_TRACKED_SINCE] = earliest_tracked.isoformat()
+    if not dated:
+        primary[ATTR_FIRST_SEEN] = None
+        primary[ATTR_FIRST_SEEN_SOURCE] = SOURCE_UNKNOWN
+        return
+    when, source = min(dated, key=lambda item: item[0])
+    if earliest_tracked is not None and earliest_tracked < when:
+        primary[ATTR_FIRST_SEEN] = None
+        primary[ATTR_FIRST_SEEN_SOURCE] = SOURCE_UNKNOWN
+        return
+    primary[ATTR_FIRST_SEEN] = when.isoformat()
+    primary[ATTR_FIRST_SEEN_SOURCE] = source
+
+
 class LightLifetimeTracker:
     """Accumulates lifetime on-time and dropout counts for every light."""
 
@@ -94,8 +171,19 @@ class LightLifetimeTracker:
         self.entry = entry
         self._store = Store[dict[str, Any]](hass, STORAGE_VERSION, STORAGE_KEY)
         self._data: dict[str, dict[str, Any]] = {}
+        # Records taken out of the ledger by a merge or transfer. Nothing is
+        # ever dropped from here automatically: it is the paper trail that
+        # makes every merge reversible by hand.
+        self._archive: list[dict[str, Any]] = []
+        self.backups = LedgerBackups(hass)
         self._heartbeat: datetime | None = None
         self._unsubs: list[Any] = []
+        # Entity_ids removed from the entity registry during this run. Their
+        # state can linger for a moment after the registry event, so they are
+        # treated as gone straight away rather than when the state goes.
+        self._gone: set[str] = set()
+        # Entity_ids whose sensors have been asked for this run.
+        self._announced: set[str] = set()
 
     # ------------------------------------------------------------------
     # Options
@@ -123,6 +211,14 @@ class LightLifetimeTracker:
         return set(self.entry.options.get(CONF_INCLUDED_ENTITIES, []))
 
     @property
+    def _included_switches(self) -> set[str]:
+        return set(self.entry.options.get(CONF_INCLUDED_SWITCHES, []))
+
+    @property
+    def _auto_inherit(self) -> bool:
+        return self.entry.options.get(CONF_AUTO_INHERIT, DEFAULT_AUTO_INHERIT)
+
+    @property
     def _manufacturers(self) -> set[str]:
         """Allowed manufacturers; empty means no brand filtering at all."""
         return {m for m in self.entry.options.get(CONF_MANUFACTURERS, []) if m}
@@ -135,8 +231,11 @@ class LightLifetimeTracker:
         stored = await self._store.async_load()
         if stored:
             self._data = stored.get("entities", {}) or {}
+            self._archive = list(stored.get("archived", []) or [])
             self._heartbeat = _parse(stored.get("heartbeat"))
+        await self.backups.async_load()
 
+        self._migrate_records()
         self._close_stale_intervals()
 
         self._unsubs.append(
@@ -145,6 +244,11 @@ class LightLifetimeTracker:
         self._unsubs.append(
             self.hass.bus.async_listen(
                 er.EVENT_ENTITY_REGISTRY_UPDATED, self._handle_registry_updated
+            )
+        )
+        self._unsubs.append(
+            self.hass.bus.async_listen(
+                dr.EVENT_DEVICE_REGISTRY_UPDATED, self._handle_device_updated
             )
         )
         self._unsubs.append(
@@ -165,6 +269,135 @@ class LightLifetimeTracker:
             unsub()
         self._unsubs.clear()
         await self._async_flush()
+        await self.backups.async_flush()
+
+    # ------------------------------------------------------------------
+    # Identity
+    # ------------------------------------------------------------------
+    @callback
+    def _migrate_records(self) -> None:
+        """Give every record a ledger_id and whatever identity is still knowable.
+
+        The ledger_id of an existing record is exactly what the sensors were
+        keyed on before ledger ids existed -- the registry id, or the entity_id
+        for an unregistered light -- so every existing sensor keeps its
+        unique_id, its entity_id and its statistics.
+        """
+        registry = er.async_get(self.hass)
+        seen: set[str] = set()
+        for entity_id, record in self._data.items():
+            if not record.get(ATTR_LEDGER_ID):
+                entry = registry.async_get(entity_id)
+                record[ATTR_LEDGER_ID] = entry.id if entry is not None else entity_id
+            if record[ATTR_LEDGER_ID] in seen:
+                # Never let two records share sensors.
+                record[ATTR_LEDGER_ID] = uuid.uuid4().hex
+            seen.add(record[ATTR_LEDGER_ID])
+            if registry.async_get(entity_id) is not None:
+                self._refresh_identity(entity_id, record)
+            elif not record.get(ATTR_IEEE):
+                ieee = ieee_for_deleted_entity(self.hass, entity_id)
+                if ieee:
+                    record[ATTR_IEEE] = ieee
+
+    @callback
+    def _refresh_identity(self, entity_id: str, record: dict[str, Any]) -> None:
+        """Note the registry id, device and IEEE address now behind a record.
+
+        Only ever adds or updates: a bulb that is currently unregistered keeps
+        the identity it last had, which is what lets a successor be matched.
+        """
+        entry = er.async_get(self.hass).async_get(entity_id)
+        if entry is None:
+            return
+        record[ATTR_REGISTRY_ID] = entry.id
+        created = getattr(entry, "created_at", None)
+        if isinstance(created, datetime) and created.year > EPOCH_SENTINEL_YEAR:
+            record["registry_created_at"] = dt_util.as_utc(created).isoformat()
+        if entry.device_id:
+            record[ATTR_DEVICE_ID] = entry.device_id
+        ieee = ieee_for_entity(self.hass, entity_id)
+        if ieee:
+            record[ATTR_IEEE] = ieee
+
+    @callback
+    def _is_live(self, entity_id: str) -> bool:
+        """Whether Home Assistant still has this entity at all."""
+        if er.async_get(self.hass).async_get(entity_id) is not None:
+            return True
+        if entity_id in self._gone:
+            return False
+        return self.hass.states.get(entity_id) is not None
+
+    @callback
+    def _same_bulb(self, a: dict[str, Any], b: dict[str, Any]) -> bool:
+        """Whether two records describe the same physical device.
+
+        The IEEE address decides when both records know one; the device id is
+        only a fallback, and never overrides two different addresses.
+        """
+        ieee_a, ieee_b = a.get(ATTR_IEEE), b.get(ATTR_IEEE)
+        if ieee_a and ieee_b:
+            return ieee_a == ieee_b
+        dev_a, dev_b = a.get(ATTR_DEVICE_ID), b.get(ATTR_DEVICE_ID)
+        return bool(dev_a and dev_a == dev_b)
+
+    @callback
+    def _is_successor(self, old: dict[str, Any], new_entity_id: str) -> bool:
+        """Whether new_entity_id was registered after ``old`` stopped being new.
+
+        Guards multi-endpoint devices, where two lights share one address and
+        one device but are not each other's history.
+        """
+        entry = er.async_get(self.hass).async_get(new_entity_id)
+        created = getattr(entry, "created_at", None) if entry else None
+        if not isinstance(created, datetime) or created.year <= EPOCH_SENTINEL_YEAR:
+            return False
+        reference = _parse(old.get("registry_created_at")) or _parse(
+            old.get(ATTR_TRACKED_SINCE)
+        )
+        if reference is None:
+            return False
+        return dt_util.as_utc(created) - reference >= SUCCESSOR_MIN_GAP
+
+    @callback
+    def _identity_of(self, entity_id: str) -> dict[str, Any]:
+        probe: dict[str, Any] = {}
+        self._refresh_identity(entity_id, probe)
+        return probe
+
+    @callback
+    def _dead_predecessors(self, entity_id: str) -> list[str]:
+        """Records of vanished entities that were this entity's bulb."""
+        probe = self._identity_of(entity_id)
+        if not probe.get(ATTR_IEEE) and not probe.get(ATTR_DEVICE_ID):
+            return []
+        return [
+            key
+            for key, record in self._data.items()
+            if key != entity_id
+            and not self._is_live(key)
+            and self._same_bulb(record, probe)
+            and self._is_successor(record, entity_id)
+        ]
+
+    @callback
+    def _live_successors(self, entity_id: str) -> list[str]:
+        """Tracked, live entities that took over this (vanished) entity's bulb."""
+        record = self._data.get(entity_id)
+        if record is None or not (record.get(ATTR_IEEE) or record.get(ATTR_DEVICE_ID)):
+            return []
+        out = []
+        for key in self._data:
+            if key == entity_id or not self._is_live(key):
+                continue
+            if not self._should_track(key):
+                continue
+            if self._same_bulb(record, self._identity_of(key)) and self._is_successor(
+                record, key
+            ):
+                out.append(key)
+        return out
 
     # ------------------------------------------------------------------
     # Startup reconciliation
@@ -195,21 +428,37 @@ class LightLifetimeTracker:
     def _handle_started(self, _hass: HomeAssistant) -> None:
         """Discover lights once the state machine is populated."""
         now = dt_util.utcnow()
+        latest = self.backups.latest_created()
+        if latest is None or (now - latest).total_seconds() >= BACKUP_DAILY_SECONDS:
+            self.backups.snapshot(self._serialize(), "daily")
+
         discovered: list[str] = []
-        for state in self.hass.states.async_all("light"):
+        for state in self.hass.states.async_all(TRACKED_DOMAINS):
             if not self._should_track(state.entity_id):
                 continue
-            if state.entity_id not in self._data:
-                discovered.append(state.entity_id)
+            discovered.append(state.entity_id)
             record = self._ensure(state.entity_id)
+            self._refresh_identity(state.entity_id, record)
             # Re-open an interval for anything already lit at startup.
             if state.state == STATE_ON and record.get(ATTR_ON_SINCE) is None:
                 record[ATTR_ON_SINCE] = now.isoformat()
 
         self._settle_unlit_intervals(now)
+        # A bulb removed while Home Assistant was down never sent a removal
+        # event, so its successor is looked for here instead.
+        if self._auto_inherit:
+            for entity_id in list(self._data):
+                if entity_id in self._data and not self._is_live(entity_id):
+                    self._hand_over(entity_id)
         self._schedule_save()
         for entity_id in discovered:
-            async_dispatcher_send(self.hass, SIGNAL_NEW_ENTITY, entity_id)
+            self._announce(entity_id)
+
+    @callback
+    def _announce(self, entity_id: str) -> None:
+        """Ask the sensor platform for this entity's sensors (idempotent there)."""
+        self._announced.add(entity_id)
+        async_dispatcher_send(self.hass, SIGNAL_NEW_ENTITY, entity_id)
 
     @callback
     def _settle_unlit_intervals(self, now: datetime) -> None:
@@ -240,12 +489,16 @@ class LightLifetimeTracker:
     @callback
     def _handle_state_changed(self, event: Event) -> None:
         entity_id: str | None = event.data.get("entity_id")
-        if not entity_id or not entity_id.startswith(LIGHT_PREFIX):
+        if not entity_id or entity_id.split(".", 1)[0] not in TRACKED_DOMAINS:
             return
         new_state = event.data.get("new_state")
         if new_state is None:
             return  # entity removed
         old_state = event.data.get("old_state")
+        if old_state is None:
+            # Added to the state machine again: an unregistered (YAML) light
+            # that was removed earlier is back.
+            self._gone.discard(entity_id)
         old_value = old_state.state if old_state else None
         # Attribute-only churn (brightness/colour from adaptive lighting and the
         # like) carries no lifetime signal and is by far the bulk of the traffic.
@@ -254,15 +507,13 @@ class LightLifetimeTracker:
         if not self._should_track(entity_id):
             return
 
-        is_new = entity_id not in self._data
         record = self._ensure(entity_id)
         self._apply_transition(record, old_value, new_state.state, event.time_fired)
         self._schedule_save()
 
-        if is_new:
-            async_dispatcher_send(self.hass, SIGNAL_NEW_ENTITY, entity_id)
-        else:
-            async_dispatcher_send(self.hass, SIGNAL_UPDATED, entity_id)
+        if entity_id not in self._announced:
+            self._announce(entity_id)
+        async_dispatcher_send(self.hass, SIGNAL_UPDATED, entity_id)
 
     @callback
     def _apply_transition(
@@ -299,23 +550,285 @@ class LightLifetimeTracker:
 
     @callback
     def _handle_registry_updated(self, event: Event) -> None:
-        """Follow entity_id renames so counters are not orphaned."""
-        if event.data.get("action") != "update":
+        """Keep the ledger attached to the bulb through every registry change."""
+        action = event.data.get("action")
+        entity_id: str | None = event.data.get("entity_id")
+        if not entity_id or entity_id.split(".", 1)[0] not in TRACKED_DOMAINS:
+            return
+
+        if action == "create":
+            self._gone.discard(entity_id)
+            if not self._should_track(entity_id):
+                return
+            record = self._ensure(entity_id)
+            self._refresh_identity(entity_id, record)
+            self._schedule_save()
+            self._announce(entity_id)
+            return
+
+        if action == "remove":
+            self._handle_entity_removed(entity_id)
+            return
+
+        if action != "update":
             return
         changes = event.data.get("changes") or {}
-        if "entity_id" not in changes:
+        if "entity_id" in changes:
+            old_id = changes["entity_id"]
+            if old_id and old_id != entity_id:
+                self._rename(old_id, entity_id)
+        record = self._data.get(entity_id)
+        if record is not None and ("device_id" in changes or "entity_id" in changes):
+            self._refresh_identity(entity_id, record)
+            # A light that only gets its device after it was first seen (a
+            # Zigbee2MQTT discovery race) is matched to its predecessor now.
+            if self._auto_inherit and self._should_track(entity_id):
+                self._inherit(entity_id)
+            self._schedule_save()
+        if record is not None and changes.keys() & {
+            "entity_id",
+            "device_id",
+            "name",
+            "original_name",
+        }:
+            async_dispatcher_send(self.hass, SIGNAL_SOURCE_CHANGED, entity_id)
+
+    @callback
+    def _handle_device_updated(self, event: Event) -> None:
+        """Prune after a device removal; re-name sensors after a device rename."""
+        action = event.data.get("action")
+        device_id = event.data.get("device_id")
+        if not device_id:
             return
-        old_id = changes["entity_id"]
-        new_id = event.data.get("entity_id")
-        if not old_id or not new_id or old_id not in self._data:
+        affected = [
+            key
+            for key, record in self._data.items()
+            if record.get(ATTR_DEVICE_ID) == device_id
+        ]
+        if action == "remove":
+            # The entity registry removes the device's entities itself and
+            # each one arrives as its own event; this is the safety net for an
+            # integration that removes the device first.
+            for key in affected:
+                if not self._is_live(key):
+                    async_dispatcher_send(self.hass, SIGNAL_REMOVED, key)
+        elif action == "update":
+            changes = event.data.get("changes") or {}
+            if changes.keys() & {"name", "name_by_user"}:
+                for key in affected:
+                    async_dispatcher_send(self.hass, SIGNAL_SOURCE_CHANGED, key)
+
+    @callback
+    def _handle_entity_removed(self, entity_id: str) -> None:
+        """The light left the entity registry: settle it and prune its sensors.
+
+        The record itself is kept -- a light can be removed and re-added under
+        the same entity_id, and its history must still be there when it is.
+        """
+        self._gone.add(entity_id)
+        self._announced.discard(entity_id)
+        record = self._data.get(entity_id)
+        if record is not None:
+            self._close_interval(record, dt_util.utcnow())
+            self._schedule_save()
+            if self._auto_inherit:
+                self._hand_over(entity_id)
+        async_dispatcher_send(self.hass, SIGNAL_REMOVED, entity_id)
+        _LOGGER.debug("%s left the entity registry; pruning its sensors", entity_id)
+
+    @callback
+    def _rename(self, old_id: str, new_id: str) -> None:
+        """Move a record to a new entity_id without ever losing what is there.
+
+        If ``new_id`` already has history -- a dead bulb whose entity_id is
+        being reused -- the two are merged rather than one replacing the other.
+        The moving record stays primary: its ledger id is what the renamed
+        entity's sensors are keyed on.
+        """
+        if old_id not in self._data:
             return
-        self._data[new_id] = self._data.pop(old_id)
+        existing = self._data.get(new_id)
+        if existing is not None and not _is_empty(existing):
+            self.backups.snapshot(self._serialize(), f"rename {old_id} -> {new_id}")
+        moving = self._data.pop(old_id)
+        if existing is not None and not _is_empty(existing):
+            self._combine(moving, existing, new_id, "entity_id reused by a rename")
+            self._archive_record(new_id, existing, "entity_id reused by a rename", new_id)
+            _LOGGER.info(
+                "Merged the existing history of %s into %s, renamed onto it",
+                new_id,
+                old_id,
+            )
+        _remember_previous(moving, old_id)
+        self._data[new_id] = moving
         self._schedule_save()
         # Sensors capture their source entity_id at construction, so moving the
         # ledger key alone would leave them reading an id that no longer has a
         # record -- reporting 0 and never updating again.
         async_dispatcher_send(self.hass, SIGNAL_RENAMED, old_id, new_id)
+        if existing is not None:
+            # The superseded record's sensors, if any survived, go now.
+            async_dispatcher_send(self.hass, SIGNAL_REMOVED, None)
         _LOGGER.debug("Migrated lifetime counters %s -> %s", old_id, new_id)
+
+    # ------------------------------------------------------------------
+    # Inheritance and merging
+    # ------------------------------------------------------------------
+    @callback
+    def _inherit(self, entity_id: str) -> bool:
+        """Fold the one vanished record that was this bulb into its record."""
+        candidates = self._dead_predecessors(entity_id)
+        if len(candidates) != 1:
+            if len(candidates) > 1:
+                _LOGGER.info(
+                    "%s matches several removed lights (%s); not guessing. Use "
+                    "light_lifetime.transfer_history to carry one over",
+                    entity_id,
+                    ", ".join(sorted(candidates)),
+                )
+            return False
+        self.merge(candidates[0], entity_id, MERGE_ADD, reason="same device", notify=True)
+        return True
+
+    @callback
+    def _hand_over(self, entity_id: str) -> bool:
+        """Fold a vanished record into the one live entity that replaced it."""
+        successors = self._live_successors(entity_id)
+        if len(successors) != 1:
+            return False
+        self.merge(entity_id, successors[0], MERGE_ADD, reason="same device", notify=True)
+        return True
+
+    @callback
+    def _combine(
+        self,
+        primary: dict[str, Any],
+        secondary: dict[str, Any],
+        secondary_id: str,
+        reason: str,
+    ) -> None:
+        """Add secondary's history into primary, in place. Nothing shrinks."""
+        provenance: dict[str, Any] = {
+            "entity_id": secondary_id,
+            "at": dt_util.utcnow().isoformat(),
+            "reason": reason,
+        }
+        for key in COUNTER_KEYS:
+            value = secondary.get(key, 0) or 0
+            provenance[key] = value
+            if key == ATTR_ON_SECONDS:
+                primary[key] = float(primary.get(key, 0.0) or 0.0) + float(value)
+            else:
+                primary[key] = int(primary.get(key, 0) or 0) + int(value)
+        provenance[ATTR_FIRST_SEEN] = secondary.get(ATTR_FIRST_SEEN)
+        _merge_dates(primary, secondary)
+        for previous in secondary.get(ATTR_PREVIOUS_IDS, []) + [secondary_id]:
+            _remember_previous(primary, previous)
+        primary.setdefault(ATTR_MERGED_FROM, []).append(provenance)
+        for key in (ATTR_IEEE, ATTR_DEVICE_ID):
+            if not primary.get(key) and secondary.get(key):
+                primary[key] = secondary[key]
+
+    @callback
+    def _archive_record(
+        self, entity_id: str, record: dict[str, Any], reason: str, into: str | None
+    ) -> None:
+        if _is_empty(record) and not record.get(ATTR_FIRST_SEEN):
+            return
+        self._archive.append(
+            {
+                "entity_id": entity_id,
+                "archived_at": dt_util.utcnow().isoformat(),
+                "reason": reason,
+                "merged_into": into,
+                "record": record,
+            }
+        )
+
+    @callback
+    def merge(
+        self,
+        source_id: str,
+        target_id: str,
+        mode: str = MERGE_ADD,
+        *,
+        reason: str = "transfer_history",
+        notify: bool = False,
+    ) -> dict[str, Any]:
+        """Carry ``source_id``'s history onto ``target_id``.
+
+        add: counters are summed, the earliest first-seen date wins.
+        replace: the target takes the source's counters and dates outright;
+        what the target had is archived, not discarded.
+
+        The source record leaves the ledger but is archived, and a backup is
+        taken first, so nothing here destroys history.
+        """
+        if source_id == target_id:
+            raise ValueError("source and target are the same")
+        source = self._data.get(source_id)
+        if source is None:
+            raise KeyError(source_id)
+        self.backups.snapshot(
+            self._serialize(), f"{reason}: {source_id} -> {target_id} ({mode})"
+        )
+        now = dt_util.utcnow()
+        self._close_interval(source, now)
+        self._data.pop(source_id)
+        target = self._data.get(target_id)
+        if target is None:
+            target = self._ensure(target_id, inherit=False)
+
+        if mode == MERGE_REPLACE:
+            self._archive_record(target_id, dict(target), f"replaced by {source_id}", None)
+            was_open = bool(target.get(ATTR_ON_SINCE))
+            for key in COUNTER_KEYS:
+                target[key] = source.get(key, 0)
+            for key in (ATTR_FIRST_SEEN, ATTR_FIRST_SEEN_SOURCE, ATTR_TRACKED_SINCE):
+                target[key] = source.get(key)
+            target[ATTR_ON_SINCE] = now.isoformat() if was_open else None
+            target.setdefault(ATTR_MERGED_FROM, []).append(
+                {
+                    "entity_id": source_id,
+                    "at": now.isoformat(),
+                    "reason": f"{reason} (replace)",
+                    **{key: source.get(key, 0) for key in COUNTER_KEYS},
+                }
+            )
+            _remember_previous(target, source_id)
+        else:
+            self._combine(target, source, source_id, reason)
+        self._archive_record(source_id, source, reason, target_id)
+
+        if self._is_live(source_id) and self._should_track(source_id):
+            # Transferring away from a light that still exists leaves it with
+            # a fresh record, so it keeps counting from here.
+            self._ensure(source_id, inherit=False)
+            async_dispatcher_send(self.hass, SIGNAL_UPDATED, source_id)
+        else:
+            async_dispatcher_send(self.hass, SIGNAL_REMOVED, source_id)
+        self._schedule_save()
+        if self._should_track(target_id):
+            self._announce(target_id)
+        async_dispatcher_send(self.hass, SIGNAL_UPDATED, target_id)
+        _LOGGER.info(
+            "Carried lifetime history %s -> %s (%s, %s)", source_id, target_id, mode, reason
+        )
+        if notify:
+            persistent_notification.async_create(
+                self.hass,
+                (
+                    f"`{target_id}` looks like the same bulb as `{source_id}` "
+                    f"(same device), so its lifetime history was carried over: "
+                    f"{float(source.get(ATTR_ON_SECONDS, 0.0)) / 3600.0:.1f} h on, "
+                    f"{int(source.get(ATTR_TURN_ON_COUNT, 0))} turn-ons. A backup "
+                    "was taken first; restore it with `light_lifetime.restore_backup` "
+                    "if this was wrong."
+                ),
+                title="Light Lifetime carried history over",
+                notification_id=f"{DOMAIN}_inherit_{target_id}",
+            )
+        return target
 
     async def _handle_heartbeat(self, _now: datetime) -> None:
         self._heartbeat = dt_util.utcnow()
@@ -364,9 +877,16 @@ class LightLifetimeTracker:
         # bulb, or an id that was never one -- keeps its history in the ledger
         # but stops counting. Otherwise it inflates the fleet totals forever
         # and its sensors are rebuilt on every reload under a fresh unique_id,
-        # because `_stable_id` has no registry id left to key on. The state
-        # machine is checked too: YAML lights are real but never registered.
-        if entry is None and self.hass.states.get(entity_id) is None:
+        # because it has no registry entry left. The state machine is checked
+        # too: YAML lights are real but never registered.
+        if entry is None and not self._is_live(entity_id):
+            return False
+
+        # Switches are strictly opt-in, in either mode, and an explicit pick is
+        # not second-guessed by the brand or aggregate filters.
+        if entity_id.startswith(f"{SWITCH_DOMAIN}."):
+            return entity_id in self._included_switches
+        if not entity_id.startswith(f"{LIGHT_DOMAIN}."):
             return False
 
         # Opt-in mode: only the explicitly chosen lights, nothing else. New
@@ -421,23 +941,72 @@ class LightLifetimeTracker:
         return None, SOURCE_UNKNOWN
 
     @callback
-    def _ensure(self, entity_id: str) -> dict[str, Any]:
+    def _ensure(self, entity_id: str, inherit: bool = True) -> dict[str, Any]:
+        """The entity's record, creating -- or inheriting -- one if it has none."""
         record = self._data.get(entity_id)
-        if record is None:
-            first_seen, source = self._resolve_first_seen(entity_id)
-            record = {
-                ATTR_ON_SECONDS: 0.0,
-                ATTR_DROPOUTS: 0,
-                ATTR_TURN_ON_COUNT: 0,
-                ATTR_TURN_OFF_COUNT: 0,
-                ATTR_FIRST_SEEN: first_seen,
-                ATTR_FIRST_SEEN_SOURCE: source,
-                ATTR_TRACKED_SINCE: dt_util.utcnow().isoformat(),
-                ATTR_ON_SINCE: None,
-            }
-            self._data[entity_id] = record
-            _LOGGER.debug("Tracking %s (first_seen=%s)", entity_id, source)
+        if record is not None:
+            return record
+        first_seen, source = self._resolve_first_seen(entity_id)
+        ledger_id = self._new_ledger_id(entity_id)
+        record = {
+            ATTR_ON_SECONDS: 0.0,
+            ATTR_DROPOUTS: 0,
+            ATTR_TURN_ON_COUNT: 0,
+            ATTR_TURN_OFF_COUNT: 0,
+            ATTR_FIRST_SEEN: first_seen,
+            ATTR_FIRST_SEEN_SOURCE: source,
+            ATTR_TRACKED_SINCE: dt_util.utcnow().isoformat(),
+            ATTR_ON_SINCE: None,
+            ATTR_LEDGER_ID: ledger_id,
+        }
+        self._data[entity_id] = record
+        self._refresh_identity(entity_id, record)
+        _LOGGER.debug("Tracking %s (first_seen=%s)", entity_id, source)
+        if inherit and self._auto_inherit and self._inherit(entity_id):
+            return self._data[entity_id]
+        if inherit:
+            self._schedule_auto_backfill(entity_id)
         return record
+
+    @callback
+    def _new_ledger_id(self, entity_id: str) -> str:
+        """Registry id where there is one, as sensors were always keyed."""
+        entry = er.async_get(self.hass).async_get(entity_id)
+        ledger_id = entry.id if entry is not None else entity_id
+        if any(r.get(ATTR_LEDGER_ID) == ledger_id for r in self._data.values()):
+            ledger_id = uuid.uuid4().hex
+        return ledger_id
+
+    @callback
+    def _schedule_auto_backfill(self, entity_id: str) -> None:
+        """Seed a brand-new record from whatever the recorder still holds.
+
+        Only for records that inherited nothing: a light already in the
+        recorder under this entity_id (one tracked before it was excluded, or
+        one whose record was lost) gets that history back. Delayed so the
+        recorder has committed the state that created the record; the replay
+        then replaces the few live seconds counted meanwhile.
+        """
+        if "recorder" not in self.hass.config.components:
+            return
+
+        async def _run(_now: datetime) -> None:
+            record = self._data.get(entity_id)
+            if record is None or record.get("backfilled_at") or record.get(
+                ATTR_MERGED_FROM
+            ):
+                return
+            try:
+                from homeassistant.components.recorder import get_instance
+
+                days = max(1, int(get_instance(self.hass).keep_days))
+                await self.async_backfill(
+                    [entity_id], days=days, overwrite=True, backup=False
+                )
+            except Exception:  # noqa: BLE001 - a seed is best effort
+                _LOGGER.debug("Automatic backfill of %s failed", entity_id, exc_info=True)
+
+        self._unsubs.append(async_call_later(self.hass, AUTO_BACKFILL_DELAY, _run))
 
     # ------------------------------------------------------------------
     # Persistence
@@ -446,6 +1015,7 @@ class LightLifetimeTracker:
     def _serialize(self) -> dict[str, Any]:
         return {
             "entities": self._data,
+            "archived": self._archive,
             "heartbeat": (self._heartbeat or dt_util.utcnow()).isoformat(),
         }
 
@@ -462,6 +1032,85 @@ class LightLifetimeTracker:
     @callback
     def tracked_entities(self) -> list[str]:
         return list(self._data)
+
+    @callback
+    def ledger_id(self, entity_id: str) -> str | None:
+        record = self._data.get(entity_id)
+        return record.get(ATTR_LEDGER_ID) if record else None
+
+    @callback
+    def ledger_ids(self) -> dict[str, str]:
+        """ledger_id -> entity_id, for every record."""
+        return {
+            record[ATTR_LEDGER_ID]: entity_id
+            for entity_id, record in self._data.items()
+            if record.get(ATTR_LEDGER_ID)
+        }
+
+    @callback
+    def has_record(self, entity_id: str) -> bool:
+        return entity_id in self._data
+
+    @callback
+    def is_live(self, entity_id: str) -> bool:
+        return self._is_live(entity_id)
+
+    @callback
+    def dead_records(self) -> list[str]:
+        """Records whose entity no longer exists, most hours first."""
+        dead = [e for e in self._data if not self._is_live(e)]
+        return sorted(dead, key=lambda e: -self.on_seconds(e))
+
+    @callback
+    def describe(self, entity_id: str) -> dict[str, Any]:
+        record = self._data.get(entity_id, {})
+        first_seen = _parse(record.get(ATTR_FIRST_SEEN))
+        return {
+            "entity_id": entity_id,
+            "status": "live" if self._is_live(entity_id) else "dead",
+            "tracked": self._should_track(entity_id),
+            "on_hours": round(self.on_seconds(entity_id) / 3600.0, 2),
+            "turn_on_count": self.turn_on_count(entity_id),
+            "turn_off_count": self.turn_off_count(entity_id),
+            "dropouts": self.dropouts(entity_id),
+            "first_seen": first_seen.isoformat() if first_seen else None,
+            "ieee": record.get(ATTR_IEEE),
+            "previous_entity_ids": list(record.get(ATTR_PREVIOUS_IDS, [])),
+        }
+
+    @callback
+    def list_records(self) -> dict[str, Any]:
+        return {
+            "records": [self.describe(e) for e in sorted(self._data)],
+            "archived": [
+                {
+                    "entity_id": item["entity_id"],
+                    "archived_at": item["archived_at"],
+                    "reason": item["reason"],
+                    "merged_into": item.get("merged_into"),
+                    "on_hours": round(
+                        float(item["record"].get(ATTR_ON_SECONDS, 0.0)) / 3600.0, 2
+                    ),
+                }
+                for item in self._archive
+            ],
+        }
+
+    async def async_restore(self, backup_id: str) -> None:
+        """Put a backed-up ledger back, after backing up the current one."""
+        ledger = self.backups.get(backup_id)
+        if ledger is None:
+            raise KeyError(backup_id)
+        self.backups.snapshot(self._serialize(), f"before restoring {backup_id}")
+        self._data = ledger.get("entities", {}) or {}
+        self._archive = list(ledger.get("archived", []) or [])
+        self._migrate_records()
+        # Intervals in the snapshot were open at snapshot time; whatever is lit
+        # now is re-opened from now by the reload's startup pass.
+        for record in self._data.values():
+            record[ATTR_ON_SINCE] = None
+        await self._async_flush()
+        await self.backups.async_flush()
 
     @callback
     def on_seconds(self, entity_id: str) -> float:
@@ -545,6 +1194,7 @@ class LightLifetimeTracker:
         entity_ids: list[str] | None = None,
         days: int = 30,
         overwrite: bool = False,
+        backup: bool = True,
     ) -> dict[str, Any]:
         """Seed counters from recorder history.
 
@@ -562,6 +1212,8 @@ class LightLifetimeTracker:
         if not targets:
             return {"updated": 0, "skipped": 0, "entities": {}}
 
+        if overwrite and backup:
+            self.backups.snapshot(self._serialize(), "backfill with overwrite")
         end = dt_util.utcnow()
         start = end - timedelta(days=days)
 
@@ -673,6 +1325,13 @@ class LightLifetimeTracker:
         """Zero an entity's counters -- use after physically replacing a bulb."""
         now = dt_util.utcnow()
         state = self.hass.states.get(entity_id)
+        previous = self._data.get(entity_id)
+        if previous is not None and not _is_empty(previous):
+            self.backups.snapshot(self._serialize(), f"reset {entity_id}")
+            # A reset is a deliberate new bulb, so the old one's history is
+            # archived rather than thrown away.
+            self._archive_record(entity_id, dict(previous), "reset", None)
+        ledger_id = (previous or {}).get(ATTR_LEDGER_ID)
         self._data[entity_id] = {
             ATTR_ON_SECONDS: 0.0,
             ATTR_DROPOUTS: 0,
@@ -685,6 +1344,11 @@ class LightLifetimeTracker:
             if state is not None and state.state == STATE_ON
             else None,
         }
+        if ledger_id:
+            self._data[entity_id][ATTR_LEDGER_ID] = ledger_id
+        else:
+            self._data[entity_id][ATTR_LEDGER_ID] = self._new_ledger_id(entity_id)
+        self._refresh_identity(entity_id, self._data[entity_id])
         self._schedule_save()
         async_dispatcher_send(self.hass, SIGNAL_UPDATED, entity_id)
 
@@ -699,7 +1363,15 @@ class LightLifetimeTracker:
         first_seen: datetime | None = None,
     ) -> None:
         """Seed counters, e.g. from a known install date or a prior estimate."""
-        record = self._ensure(entity_id)
+        record = self._ensure(entity_id, inherit=False)
+        lowers = (
+            (on_hours is not None and on_hours * 3600.0 < float(record.get(ATTR_ON_SECONDS, 0.0)))
+            or (dropouts is not None and dropouts < int(record.get(ATTR_DROPOUTS, 0)))
+            or (turn_on_count is not None and turn_on_count < int(record.get(ATTR_TURN_ON_COUNT, 0)))
+            or (turn_off_count is not None and turn_off_count < int(record.get(ATTR_TURN_OFF_COUNT, 0)))
+        )
+        if lowers:
+            self.backups.snapshot(self._serialize(), f"set_values lowered {entity_id}")
         if on_hours is not None:
             record[ATTR_ON_SECONDS] = float(on_hours) * 3600.0
             if record.get(ATTR_ON_SINCE):

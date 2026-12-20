@@ -408,7 +408,10 @@ async def test_deleted_bulb_stops_counting_but_keeps_its_history(
     assert tracker.should_track(source) is False
     assert tracker.lights_tracked() == 0
     # The ledger still holds the history, as it does for any untracked light.
-    assert tracker._data[source][ATTR_ON_SECONDS] == 7200.0
+    # The light was on when it was removed, so its open interval is settled
+    # at the removal rather than left running.
+    assert tracker._data[source][ATTR_ON_SECONDS] == pytest.approx(7200.0, abs=5)
+    assert tracker._data[source][ATTR_ON_SINCE] is None
 
 
 async def test_yaml_light_without_a_registry_entry_is_still_tracked(

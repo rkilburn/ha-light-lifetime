@@ -19,7 +19,7 @@ from homeassistant.const import (
     STATE_ON,
     STATE_UNAVAILABLE,
 )
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import CoreState, Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
@@ -308,7 +308,7 @@ class LightLifetimeTracker:
             # by `count_downtime`. Re-anchoring it would discard that time.
             if not was_on and not record.get(ATTR_ON_SINCE):
                 record[ATTR_ON_SINCE] = when.isoformat()
-        elif new_value == STATE_OFF or was_on or self.hass.is_running:
+        elif new_value == STATE_OFF or was_on or self.hass.state is CoreState.running:
             # While Home Assistant starts, lights pass through `unavailable`
             # before their integration is up. That says nothing about the bulb,
             # so an interval carried over by `count_downtime` stays open until

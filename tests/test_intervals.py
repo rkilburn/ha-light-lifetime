@@ -148,13 +148,19 @@ async def test_count_downtime_when_the_light_loads_after_the_tracker(
     _, tracker = await _setup(hass, {"count_downtime": True})
     for state in states:
         hass.states.async_set("light.yaml", state)
-    await hass.async_block_till_done()
+        await hass.async_block_till_done()
+        # A slow boot: time spent waiting for the light still counts.
+        if state != "off":
+            freezer.tick(timedelta(hours=1))
     await hass.async_start()
     await hass.async_block_till_done()
 
-    assert tracker.on_seconds("light.yaml") == pytest.approx(72 * HOUR, abs=1)
+    booting = sum(state != "off" for state in states)
+    assert tracker.on_seconds("light.yaml") == pytest.approx(
+        (72 + booting) * HOUR, abs=1
+    )
     freezer.tick(timedelta(hours=10))
-    expected = 82 if running_after else 72
+    expected = booting + (82 if running_after else 72)
     assert tracker.on_seconds("light.yaml") == pytest.approx(expected * HOUR, abs=1)
 
 

@@ -19,7 +19,7 @@ from homeassistant.const import (
     STATE_ON,
     STATE_UNAVAILABLE,
 )
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import CoreState, Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
@@ -164,6 +164,10 @@ class LightLifetimeTracker:
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
+        # Home Assistant is demonstrably still running, so an open interval is
+        # good up to now, not just up to the last periodic heartbeat. Without
+        # this every reload costs each lit light up to five minutes.
+        self._heartbeat = dt_util.utcnow()
         await self._async_flush()
 
     # ------------------------------------------------------------------
@@ -225,12 +229,18 @@ class LightLifetimeTracker:
 
         Lights with no state at all are settled the same way; a bulb removed
         while Home Assistant was down is never visited by the discovery loop.
+        So are lights that are no longer in scope: their transitions are not
+        followed, so nothing else would ever end the interval.
         """
         for entity_id, record in self._data.items():
             if not record.get(ATTR_ON_SINCE):
                 continue
             state = self.hass.states.get(entity_id)
-            if state is None or state.state != STATE_ON:
+            if (
+                state is None
+                or state.state != STATE_ON
+                or not self._should_track(entity_id)
+            ):
                 self._close_interval(record, now)
                 _LOGGER.debug("Settled open interval for %s at startup", entity_id)
 
@@ -244,7 +254,12 @@ class LightLifetimeTracker:
             return
         new_state = event.data.get("new_state")
         if new_state is None:
-            return  # entity removed
+            # Gone from the state machine: deleted, disabled, or a YAML light
+            # mid-reload. Whatever it does next is unobserved, so its interval
+            # ends here. (On a rename the registry event has already moved the
+            # record to the new entity_id, so there is nothing to close.)
+            self._settle_interval(entity_id, event.time_fired)
+            return
         old_state = event.data.get("old_state")
         old_value = old_state.state if old_state else None
         # Attribute-only churn (brightness/colour from adaptive lighting and the
@@ -252,6 +267,8 @@ class LightLifetimeTracker:
         if old_value == new_state.state:
             return
         if not self._should_track(entity_id):
+            # It may have been lit when it left scope; do not let it run on.
+            self._settle_interval(entity_id, event.time_fired)
             return
 
         is_new = entity_id not in self._data
@@ -265,6 +282,16 @@ class LightLifetimeTracker:
             async_dispatcher_send(self.hass, SIGNAL_UPDATED, entity_id)
 
     @callback
+    def _settle_interval(self, entity_id: str, when: datetime) -> None:
+        """End an open interval on a light that can no longer be observed."""
+        record = self._data.get(entity_id)
+        if record is None or not record.get(ATTR_ON_SINCE):
+            return
+        self._close_interval(record, when)
+        self._schedule_save()
+        async_dispatcher_send(self.hass, SIGNAL_UPDATED, entity_id)
+
+    @callback
     def _apply_transition(
         self,
         record: dict[str, Any],
@@ -275,10 +302,18 @@ class LightLifetimeTracker:
         was_on = old_value == STATE_ON
         is_on = new_value == STATE_ON
 
-        if was_on and not is_on:
+        if is_on:
+            # An interval already open here is one this light never left: it
+            # was renamed while lit, or the interval was carried over a restart
+            # by `count_downtime`. Re-anchoring it would discard that time.
+            if not was_on and not record.get(ATTR_ON_SINCE):
+                record[ATTR_ON_SINCE] = when.isoformat()
+        elif new_value == STATE_OFF or was_on or self.hass.state is CoreState.running:
+            # While Home Assistant starts, lights pass through `unavailable`
+            # before their integration is up. That says nothing about the bulb,
+            # so an interval carried over by `count_downtime` stays open until
+            # `_settle_unlit_intervals` rules on it once startup is complete.
             self._close_interval(record, when)
-        elif is_on and not was_on:
-            record[ATTR_ON_SINCE] = when.isoformat()
 
         # Switch cycles count only observed off <-> on transitions. A light
         # going unavailable is a dropout, not somebody turning it off, and

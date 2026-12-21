@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+import re
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -13,12 +14,15 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.device import async_entity_id_to_device
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.dispatcher import (
+    async_dispatcher_connect,
+    async_dispatcher_send,
+)
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.util import dt as dt_util
+from homeassistant.util import dt as dt_util, slugify
 
 from .const import (
     ATTR_FIRST_SEEN_SOURCE,
@@ -31,13 +35,19 @@ from .const import (
     SENSOR_KEYS,
     SIGNAL_NEW_ENTITY,
     SIGNAL_REFRESH,
+    SIGNAL_REMOVED,
     SIGNAL_RENAMED,
+    SIGNAL_SOURCE_CHANGED,
     SIGNAL_UPDATED,
     SOURCE_UNKNOWN,
 )
 from .tracker import LightLifetimeTracker
 
 _LOGGER = logging.getLogger(__name__)
+
+# An object_id that starts with a bare IEEE address: what a sensor gets named
+# when it is created before Zigbee2MQTT has given its light a real name.
+_IEEE_OBJECT_ID = re.compile(r"^0x[0-9a-f]{16}_")
 
 
 async def async_setup_entry(
@@ -52,12 +62,44 @@ async def async_setup_entry(
 
     @callback
     def _add(entity_id: str) -> None:
-        if entity_id in known:
+        if entity_id in known or not tracker.has_record(entity_id):
+            return
+        if not tracker.should_track(entity_id):
             return
         known.add(entity_id)
         async_add_entities(
             [SENSOR_TYPES[key](tracker, entity_id) for key in keys]
         )
+
+    @callback
+    def _removed(entity_id: str | None) -> None:
+        """Prune straight away instead of waiting for the next reload."""
+        # Deferred one loop turn: a device removal also updates every entity
+        # still attached to it -- these sensors included -- and those updates
+        # are already queued. Removing the sensors first would leave each
+        # update looking for a registry entry that no longer exists.
+        hass.loop.call_soon(_prune, entity_id)
+
+    @callback
+    def _prune(entity_id: str | None) -> None:
+        gone = set()
+        if entity_id is not None:
+            if tracker.should_track(entity_id):
+                # Recreated in the meantime. The new light continues the same
+                # record, so its sensors stay and only need re-attaching.
+                async_dispatcher_send(hass, SIGNAL_SOURCE_CHANGED, entity_id)
+            else:
+                known.discard(entity_id)
+                gone.add(entity_id)
+        _async_remove_orphans(hass, entry, tracker, keys, gone=gone)
+
+    @callback
+    def _renamed(old_id: str, new_id: str) -> None:
+        # The sensors follow the rename themselves; only the bookkeeping that
+        # stops a second set being created for the new id lives here.
+        if old_id in known:
+            known.discard(old_id)
+            known.add(new_id)
 
     # The ledger keeps history for lights that are no longer tracked (so their
     # counters survive being re-included later), but only currently-tracked
@@ -73,9 +115,10 @@ async def async_setup_entry(
         )
 
     for entity_id in tracker.tracked_entities():
-        if tracker.should_track(entity_id):
-            _add(entity_id)
+        _add(entity_id)
 
+    # The startup sweep stays as a safety net for anything removed while Home
+    # Assistant was down; removals while it runs are pruned as they happen.
     _async_remove_orphans(hass, entry, tracker, keys)
 
     # Lights paired later are picked up the moment the tracker notices them --
@@ -83,6 +126,8 @@ async def async_setup_entry(
     entry.async_on_unload(
         async_dispatcher_connect(hass, SIGNAL_NEW_ENTITY, _add)
     )
+    entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_REMOVED, _removed))
+    entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_RENAMED, _renamed))
 
 
 def _enabled_keys(entry: ConfigEntry) -> tuple[str, ...]:
@@ -114,16 +159,22 @@ def _async_remove_orphans(
     entry: ConfigEntry,
     tracker: LightLifetimeTracker,
     keys: tuple[str, ...],
+    gone: set[str] | None = None,
 ) -> None:
-    """Drop entities the current options no longer ask for.
+    """Drop per-light sensors nothing will update again.
 
-    Without this, narrowing the selection in the options flow -- fewer lights,
-    or fewer sensors per light -- would leave stale entities behind that never
-    update again.
+    That is: sensors the options no longer ask for, sensors of lights that are
+    no longer tracked or no longer exist, and sensors keyed on a ledger id no
+    record carries any more (a record merged into another). ``gone`` names
+    entity_ids just removed from the registry, whose state may not have been
+    cleared yet.
     """
+    gone = gone or set()
     registry = er.async_get(hass)
-    # unique_id is "<source registry id>_<key>", so map registry ids back to
-    # entity_ids once rather than scanning per sensor.
+    by_ledger_id = tracker.ledger_ids()
+    # Sensors created before ledger ids existed were keyed on the source's
+    # registry id; the migration made those the ledger ids, but a registry id
+    # with no record behind it is still resolved so it is judged on its own.
     by_registry_id = {e.id: e.entity_id for e in registry.entities.values()}
     summary_prefix = f"{entry.entry_id}_summary_"
     summaries = entry.options.get(CONF_SUMMARY_SENSORS, DEFAULT_SUMMARY_SENSORS)
@@ -142,35 +193,58 @@ def _async_remove_orphans(
         if split is None:
             continue
         source_id, key = split
-        source_entity_id = by_registry_id.get(source_id)
+        source_entity_id = by_ledger_id.get(source_id)
         if source_entity_id is None:
-            # A registry id that no longer resolves means the bulb was deleted,
-            # so nothing will ever update this sensor again. The registry is
-            # fully loaded before any config entry is set up, so an id shaped
-            # like one and missing from it really is gone.
-            #
-            # `_stable_id` falls back to the entity_id for lights that were
-            # never registered, and those platforms may not have set up yet at
-            # this point, so an entity_id-shaped source is left alone rather
-            # than risk deleting a live sensor over a startup race.
+            source_entity_id = by_registry_id.get(source_id)
+            if source_entity_id is not None and tracker.has_record(source_entity_id):
+                # That light's sensors are keyed on its ledger id now; this
+                # is a leftover duplicate from before it inherited a record.
+                registry.async_remove(sensor.entity_id)
+                _LOGGER.debug("Removed duplicate %s", sensor.entity_id)
+                continue
+        if source_entity_id is None:
+            # Unregistered lights are keyed on their entity_id, and their
+            # platforms may not have set up yet when this runs at startup, so
+            # an entity_id-shaped source is left alone rather than risk
+            # deleting a live sensor over a startup race.
             if "." in source_id:
                 continue
             registry.async_remove(sensor.entity_id)
             _LOGGER.debug(
-                "Removed %s; its source light is no longer registered",
+                "Removed %s; no ledger record or light is behind it any more",
                 sensor.entity_id,
             )
             continue
         if key not in keys:
             registry.async_remove(sensor.entity_id)
             _LOGGER.debug("Removed %s; %s is not exposed", sensor.entity_id, key)
-        elif not tracker.should_track(source_entity_id):
+        elif (
+            hass.state is not CoreState.running
+            and source_entity_id not in gone
+            and registry.async_get(source_entity_id) is None
+            and "." in source_id
+        ):
+            # An unregistered (YAML) light has no state until its platform has
+            # set up, which can be after this. Judged again once started.
+            continue
+        elif source_entity_id in gone or not tracker.should_track(source_entity_id):
             registry.async_remove(sensor.entity_id)
             _LOGGER.debug(
                 "Removed %s; %s is no longer tracked",
                 sensor.entity_id,
                 source_entity_id,
             )
+
+
+def _source_name(hass: HomeAssistant, source_entity_id: str) -> str:
+    """The light's current human name, for a sensor with no device to sit on."""
+    entry = er.async_get(hass).async_get(source_entity_id)
+    if entry is not None and (entry.name or entry.original_name):
+        return str(entry.name or entry.original_name)
+    state = hass.states.get(source_entity_id)
+    if state is not None and state.attributes.get("friendly_name"):
+        return str(state.attributes["friendly_name"])
+    return source_entity_id.split(".", 1)[1].replace("_", " ").title()
 
 
 class LightLifetimeSensorBase(SensorEntity):
@@ -185,23 +259,83 @@ class LightLifetimeSensorBase(SensorEntity):
         self._source_entity_id = source_entity_id
         self._attr_translation_key = self._key
         self._attr_unique_id = f"{self._stable_id(tracker, source_entity_id)}_{self._key}"
-        # Attach to the bulb's own device. Assigning `device_entry` directly is
-        # the supported way to join a device owned by another config entry;
-        # passing DeviceInfo with its identifiers is deprecated in 2026.x and
-        # removed in 2027.8, and silently creates a duplicate device instead.
-        self.device_entry = async_entity_id_to_device(tracker.hass, source_entity_id)
-        if self.device_entry is None:
-            # Without a device to hang off, fall back to a readable standalone
-            # name derived from the source entity.
-            self._attr_has_entity_name = False
-            friendly = source_entity_id.split(".", 1)[1].replace("_", " ").title()
-            self._attr_name = f"{friendly} {self._key.replace('_', ' ')}"
+        self._apply_device(async_entity_id_to_device(tracker.hass, source_entity_id))
+
+    @callback
+    def _apply_device(self, device: dr.DeviceEntry | None) -> None:
+        """Sit on the bulb's own device, or stand alone named after the light.
+
+        Assigning `device_entry` directly is the supported way to join a device
+        owned by another config entry; passing DeviceInfo with its identifiers
+        is deprecated in 2026.x and removed in 2027.8, and silently creates a
+        duplicate device instead.
+        """
+        self.device_entry = device
+        if device is not None:
+            self._attr_has_entity_name = True
+            if "_attr_name" in self.__dict__:
+                del self._attr_name
+            return
+        # Named from the light's current name -- not its entity_id, which for
+        # a freshly paired Zigbee2MQTT bulb is still its IEEE address.
+        self._attr_has_entity_name = False
+        friendly = _source_name(self._tracker.hass, self._source_entity_id)
+        self._attr_name = f"{friendly} {self._key.replace('_', ' ')}"
 
     @staticmethod
     def _stable_id(tracker: LightLifetimeTracker, source_entity_id: str) -> str:
-        """Prefer the registry's immutable id so renames don't orphan entities."""
+        """The record's ledger id, which survives renames and re-pairing.
+
+        For every record that predates ledger ids it is the source's registry
+        id (or entity_id when unregistered) -- exactly what this used to
+        return -- so existing sensors keep their unique_id.
+        """
+        ledger_id = tracker.ledger_id(source_entity_id)
+        if ledger_id:
+            return ledger_id
         entry = er.async_get(tracker.hass).async_get(source_entity_id)
         return entry.id if entry is not None else source_entity_id
+
+    @callback
+    def _async_sync_source(self) -> None:
+        """Re-attach to the light's device and tidy an IEEE-shaped entity_id."""
+        if self.hass is None or self.registry_entry is None:
+            return
+        device = async_entity_id_to_device(self.hass, self._source_entity_id)
+        registry = er.async_get(self.hass)
+        current = registry.async_get(self.entity_id)
+        if current is None:
+            return
+        updates: dict[str, Any] = {}
+        if (device.id if device else None) != current.device_id:
+            self._apply_device(device)
+            updates["device_id"] = device.id if device else None
+            updates["has_entity_name"] = self._attr_has_entity_name
+            updates["original_name"] = None if device else self._attr_name
+        elif device is None:
+            # Still no device; the light may have been renamed, so re-name.
+            self._apply_device(None)
+            updates["original_name"] = self._attr_name
+
+        object_id = self.entity_id.split(".", 1)[1]
+        if _IEEE_OBJECT_ID.match(object_id) and not current.name:
+            base = (
+                (device.name_by_user or device.name)
+                if device is not None and (device.name_by_user or device.name)
+                else _source_name(self.hass, self._source_entity_id)
+            )
+            wanted = f"sensor.{slugify(f'{base} {self._key}')}"
+            if (
+                not _IEEE_OBJECT_ID.match(wanted.split(".", 1)[1])
+                and wanted != self.entity_id
+                and not registry.async_is_registered(wanted)
+                and self.hass.states.get(wanted) is None
+            ):
+                updates["new_entity_id"] = wanted
+        if updates:
+            registry.async_update_entity(self.entity_id, **updates)
+        if "new_entity_id" not in updates:
+            self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
         @callback
@@ -220,7 +354,12 @@ class LightLifetimeSensorBase(SensorEntity):
             # record and reports 0 from here on.
             if old_id == self._source_entity_id:
                 self._source_entity_id = new_id
-                self.async_write_ha_state()
+                self._async_sync_source()
+
+        @callback
+        def _source_changed(entity_id: str) -> None:
+            if entity_id == self._source_entity_id:
+                self._async_sync_source()
 
         self.async_on_remove(
             async_dispatcher_connect(self.hass, SIGNAL_UPDATED, _updated)
@@ -231,6 +370,19 @@ class LightLifetimeSensorBase(SensorEntity):
         self.async_on_remove(
             async_dispatcher_connect(self.hass, SIGNAL_RENAMED, _renamed)
         )
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, SIGNAL_SOURCE_CHANGED, _source_changed)
+        )
+        # A sensor created on an earlier run, before its light had a device
+        # or a name, is fixed up the first time it loads with this version.
+        if _IEEE_OBJECT_ID.match(self.entity_id.split(".", 1)[1]) or (
+            self.device_entry is not None
+            and self.registry_entry is not None
+            and self.registry_entry.device_id != self.device_entry.id
+        ):
+            # Deferred: an entity_id change re-adds this entity, which must
+            # not happen from inside its own add.
+            self.hass.loop.call_soon(self._async_sync_source)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -340,7 +492,9 @@ class LightAgeSensor(LightLifetimeSensorBase):
         first_seen = self._tracker.first_seen(self._source_entity_id)
         if first_seen is None:
             return None
-        return round((dt_util.utcnow() - first_seen).total_seconds() / 3600.0, 2)
+        # Whole hours: a finer value would write a new row to the recorder on
+        # every five-minute refresh, for every light, and say nothing more.
+        return float((dt_util.utcnow() - first_seen) // timedelta(hours=1))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

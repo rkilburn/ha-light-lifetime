@@ -10,7 +10,9 @@ reset:
       required: true
       selector:
         entity:
-          domain: light
+          domain:
+            - light
+            - switch
           multiple: true
 
 set_values:
@@ -25,7 +27,9 @@ set_values:
       required: true
       selector:
         entity:
-          domain: light
+          domain:
+            - light
+            - switch
           multiple: true
     on_hours:
       name: On hours
@@ -89,7 +93,9 @@ backfill:
       required: false
       selector:
         entity:
-          domain: light
+          domain:
+            - light
+            - switch
           multiple: true
     days:
       name: Days
@@ -110,3 +116,68 @@ backfill:
       default: false
       selector:
         boolean:
+
+transfer_history:
+  name: Transfer history
+  description: >-
+    Carry a light's lifetime history onto another light, or onto a switch
+    picked under "Switches to track as lights". Works for lights that no longer
+    exist in Home Assistant, e.g. after re-pairing a bulb under a new entity.
+    The source record is archived rather than deleted, and a ledger backup is
+    taken first, so restore_backup can undo it.
+  fields:
+    from_entity_id:
+      name: From
+      description: >-
+        The entity_id whose history to move. It may no longer exist; call
+        list_records to see removed lights that still have history.
+      required: true
+      example: light.kitchen_fr
+      selector:
+        text:
+    to_entity_id:
+      name: To
+      description: The tracked light or switch to receive the history.
+      required: true
+      selector:
+        entity:
+          domain:
+            - light
+            - switch
+    mode:
+      name: Mode
+      description: >-
+        add sums both histories and keeps the earliest first-seen date.
+        replace makes the target's history the source's, archiving what the
+        target had.
+      required: false
+      default: add
+      selector:
+        select:
+          options:
+            - add
+            - replace
+          translation_key: merge_mode
+
+list_records:
+  name: List records
+  description: >-
+    Return every ledger record, live or removed, with its totals, plus the
+    archive of records that were merged away.
+
+list_backups:
+  name: List backups
+  description: Return the ledger backups that restore_backup can put back.
+
+restore_backup:
+  name: Restore backup
+  description: >-
+    Replace the ledger with a backup and reload Light Lifetime. The current
+    ledger is backed up first, so a restore can be undone too.
+  fields:
+    backup_id:
+      name: Backup id
+      description: An id returned by list_backups.
+      required: true
+      selector:
+        text:

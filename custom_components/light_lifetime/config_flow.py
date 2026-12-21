@@ -26,20 +26,25 @@ from homeassistant.helpers import (
 )
 
 from .const import (
+    CONF_AUTO_INHERIT,
     CONF_COUNT_DOWNTIME,
     CONF_EXCLUDE_AGGREGATES,
     CONF_EXCLUDED_ENTITIES,
     CONF_INCLUDED_ENTITIES,
+    CONF_INCLUDED_SWITCHES,
     CONF_MANUFACTURERS,
     CONF_MODE,
     CONF_SENSORS,
     CONF_SUMMARY_SENSORS,
+    DEFAULT_AUTO_INHERIT,
     DEFAULT_COUNT_DOWNTIME,
     DEFAULT_EXCLUDE_AGGREGATES,
     DEFAULT_MODE,
     DEFAULT_SENSORS,
     DEFAULT_SUMMARY_SENSORS,
     DOMAIN,
+    MERGE_ADD,
+    MERGE_REPLACE,
     MODE_ALL,
     MODE_SELECTED,
     SECTION_BRANDS,
@@ -84,6 +89,22 @@ def _sensors_field(defaults: dict[str, Any]) -> dict[Any, Any]:
                 mode=selector.SelectSelectorMode.LIST,
             )
         )
+    }
+
+
+def _history_fields(defaults: dict[str, Any]) -> dict[Any, Any]:
+    """Switch opt-in and automatic inheritance -- the same in both modes."""
+    return {
+        vol.Optional(
+            CONF_INCLUDED_SWITCHES,
+            default=defaults.get(CONF_INCLUDED_SWITCHES, []),
+        ): selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="switch", multiple=True)
+        ),
+        vol.Optional(
+            CONF_AUTO_INHERIT,
+            default=defaults.get(CONF_AUTO_INHERIT, DEFAULT_AUTO_INHERIT),
+        ): selector.BooleanSelector(),
     }
 
 
@@ -142,6 +163,7 @@ def _all_schema(hass: HomeAssistant, defaults: dict[str, Any]) -> vol.Schema:
                     CONF_EXCLUDE_AGGREGATES, DEFAULT_EXCLUDE_AGGREGATES
                 ),
             ): selector.BooleanSelector(),
+            **_history_fields(defaults),
             **_sensors_field(defaults),
             vol.Optional(
                 CONF_SUMMARY_SENSORS,
@@ -165,6 +187,7 @@ def _selected_schema(defaults: dict[str, Any]) -> vol.Schema:
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="light", multiple=True)
             ),
+            **_history_fields(defaults),
             **_sensors_field(defaults),
             vol.Optional(
                 CONF_SUMMARY_SENSORS,
@@ -253,11 +276,13 @@ class LightLifetimeConfigFlow(_SharedSteps, ConfigFlow, domain=DOMAIN):
 
 
 class LightLifetimeOptionsFlow(_SharedSteps, OptionsFlow):
-    """Same steps, pre-filled from the options already in force."""
+    """Settings, pre-filled from the options in force, plus history tools."""
 
     def __init__(self) -> None:
         self._collected = {}
         self._defaults = {}
+        self._transfer: dict[str, Any] = {}
+        self._backup_id: str | None = None
 
     def _finish(self, options: dict[str, Any]) -> ConfigFlowResult:
         # Layered over the options already in force, because each mode's step
@@ -270,7 +295,17 @@ class LightLifetimeOptionsFlow(_SharedSteps, OptionsFlow):
             title="", data={**self.config_entry.options, **options}
         )
 
+    def _tracker(self) -> Any:
+        return self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+
     async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        return self.async_show_menu(
+            step_id="init", menu_options=["settings", "transfer", "restore"]
+        )
+
+    async def async_step_settings(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         self._defaults = dict(self.config_entry.options)
@@ -280,5 +315,174 @@ class LightLifetimeOptionsFlow(_SharedSteps, OptionsFlow):
             return await self._route(user_input[CONF_MODE])
 
         return self.async_show_form(
-            step_id="init", data_schema=_mode_schema(self._defaults)
+            step_id="settings", data_schema=_mode_schema(self._defaults)
         )
+
+    # ------------------------------------------------------------------
+    # Carry history from one light to another
+    # ------------------------------------------------------------------
+    async def async_step_transfer(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        tracker = self._tracker()
+        if tracker is None:
+            return self.async_abort(reason="not_loaded")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            source = user_input["from_entity_id"]
+            target = user_input["to_entity_id"]
+            if source == target:
+                errors["base"] = "same_entity"
+            elif not tracker.has_record(source):
+                errors["from_entity_id"] = "no_record"
+            elif not tracker.should_track(target):
+                errors["to_entity_id"] = "target_not_tracked"
+            else:
+                self._transfer = dict(user_input)
+                return await self.async_step_transfer_confirm()
+
+        dead = tracker.dead_records()
+        live = sorted(e for e in tracker.tracked_entities() if e not in set(dead))
+        options = [
+            selector.SelectOptionDict(value=e, label=_record_label(tracker, e, True))
+            for e in dead
+        ] + [
+            selector.SelectOptionDict(value=e, label=_record_label(tracker, e, False))
+            for e in live
+        ]
+        if not options:
+            return self.async_abort(reason="no_records")
+        schema = vol.Schema(
+            {
+                vol.Required("from_entity_id"): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=options, mode=selector.SelectSelectorMode.DROPDOWN
+                    )
+                ),
+                vol.Required("to_entity_id"): selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain=["light", "switch"])
+                ),
+                vol.Required("mode", default=MERGE_ADD): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=[MERGE_ADD, MERGE_REPLACE],
+                        translation_key="merge_mode",
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                ),
+            }
+        )
+        return self.async_show_form(
+            step_id="transfer",
+            data_schema=self.add_suggested_values_to_schema(schema, user_input or {}),
+            errors=errors,
+            description_placeholders={"dead": str(len(dead))},
+        )
+
+    async def async_step_transfer_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        tracker = self._tracker()
+        if tracker is None:
+            return self.async_abort(reason="not_loaded")
+        source = self._transfer["from_entity_id"]
+        target = self._transfer["to_entity_id"]
+        mode = self._transfer["mode"]
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if user_input.get("confirm"):
+                tracker.merge(source, target, mode)
+                return self.async_abort(
+                    reason="transfer_done",
+                    description_placeholders={"source": source, "target": target},
+                )
+            errors["base"] = "confirm_required"
+        return self.async_show_form(
+            step_id="transfer_confirm",
+            data_schema=vol.Schema(
+                {vol.Required("confirm", default=False): selector.BooleanSelector()}
+            ),
+            errors=errors,
+            description_placeholders={
+                "source": source,
+                "target": target,
+                "mode": mode,
+                "source_summary": _summary(tracker, source),
+                "target_summary": _summary(tracker, target),
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Restore a ledger backup
+    # ------------------------------------------------------------------
+    async def async_step_restore(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        tracker = self._tracker()
+        if tracker is None:
+            return self.async_abort(reason="not_loaded")
+        backups = tracker.backups.summaries()
+        if not backups:
+            return self.async_abort(reason="no_backups")
+        if user_input is not None:
+            self._backup_id = user_input["backup_id"]
+            return await self.async_step_restore_confirm()
+        options = [
+            selector.SelectOptionDict(
+                value=b["id"],
+                label=(
+                    f"{b['created'][:16].replace('T', ' ')} UTC -- {b['reason']} "
+                    f"({b['records']} records, {b['total_hours']} h)"
+                ),
+            )
+            for b in backups
+        ]
+        return self.async_show_form(
+            step_id="restore",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("backup_id"): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=options, mode=selector.SelectSelectorMode.LIST
+                        )
+                    )
+                }
+            ),
+        )
+
+    async def async_step_restore_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        tracker = self._tracker()
+        if tracker is None or self._backup_id is None:
+            return self.async_abort(reason="not_loaded")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if user_input.get("confirm"):
+                await tracker.async_restore(self._backup_id)
+                self.hass.config_entries.async_schedule_reload(
+                    self.config_entry.entry_id
+                )
+                return self.async_abort(reason="restored")
+            errors["base"] = "confirm_required"
+        return self.async_show_form(
+            step_id="restore_confirm",
+            data_schema=vol.Schema(
+                {vol.Required("confirm", default=False): selector.BooleanSelector()}
+            ),
+            errors=errors,
+        )
+
+
+def _summary(tracker: Any, entity_id: str) -> str:
+    if not tracker.has_record(entity_id):
+        return "no history yet"
+    info = tracker.describe(entity_id)
+    return (
+        f"{info['on_hours']} h on, {info['turn_on_count']} turn-ons, "
+        f"{info['dropouts']} dropouts"
+    )
+
+
+def _record_label(tracker: Any, entity_id: str, dead: bool) -> str:
+    status = "removed" if dead else "live"
+    return f"{entity_id} ({status}, {_summary(tracker, entity_id)})"

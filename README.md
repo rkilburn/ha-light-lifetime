@@ -95,7 +95,9 @@ schema is static, so fields cannot be hidden reactively within a single form.
 | Brands to track | all | Multi-select of the manufacturers found on your system. Empty means every brand. Track-all mode only. |
 | Lights to track | none | Opt-in mode only: the explicit allow-list. |
 | Lights to ignore | none | Track-all mode only: the exclusions. |
-| Exclude groups and rooms | on | Skip light entities that aggregate other lights (Hue Rooms and Zones, HA light groups). Leaving these in double-counts every member bulb. |
+| Switches to track as lights | none | Both modes. Switches are never tracked unless picked here — use it for smart plugs that drive a lamp. The brand and group filters do not apply to an explicit pick. |
+| Carry history over to replacement entities | on | When a light is removed and a new entity appears on the same physical device, add the old history to the new one automatically. See [Keeping history through re-pairing](#keeping-history-through-re-pairing). |
+| Exclude groups and rooms | on | Skip light entities that aggregate other lights (Hue Rooms and Zones, Zigbee2MQTT groups, HA light groups). Leaving these in double-counts every member bulb. |
 | Sensors for each light | all six | Which statistics get a sensor per light. Unticking one removes its sensors; the counters keep running underneath. |
 | Overall light sensors | on | Create the four whole-collection sensors above. Required by the prebuilt dashboard. |
 | Count downtime as on-time | off | When Home Assistant is offline, assume lights that were on stayed on. Off means only observed time counts. |
@@ -107,7 +109,47 @@ filter, so it is excluded while one is active.
 
 Narrowing the selection — fewer lights, or fewer sensors per light — removes the now-unused
 sensors, but their counters are **kept** in the ledger. Re-include a light, or re-tick a sensor,
-and its history is still there.
+and its history is still there. Renaming a light updates the lists above, so it stays chosen or
+ignored under its new name.
+
+Configure opens a menu: **Tracking settings** (everything above), **Carry history from one
+light to another**, and **Restore a ledger backup**. The two history tools change only the
+ledger, never the settings.
+
+## Keeping history through re-pairing
+
+A bulb's history belongs to the bulb, not to whichever entity currently represents it. Moving
+bulbs between integrations (Hue bridge to Zigbee2MQTT or ZHA), re-pairing them, renaming them
+or turning a plug from a light into a switch all create new registry entries; none of them
+lose history.
+
+| What happened | What Light Lifetime does |
+| --- | --- |
+| Light renamed `A` → `B` | The record moves with it. If `B` already has history (a dead bulb whose id is being reused) the two are **merged**, never overwritten. |
+| Light removed, a new one created under the **same** entity_id | The new entity continues the old record: same totals, same first-seen, same sensor unique_ids. |
+| Light removed, a new entity appears on the **same device** (same Zigbee IEEE address, or same device) | The old record is added onto the new entity's, with a notification and a backup first. |
+| New entity paired first, old one deleted afterwards | Same as above, when the old one is deleted. |
+| Removed while Home Assistant was down | Same as above, at the next start. |
+| Several earlier lights match one new entity (e.g. the segments of one strip) | Nothing is guessed, then or later, even while some of them still exist. Use `transfer_history`. |
+| Light removed for good | Its sensors are removed straight away. Its history stays in the ledger as a *removed* record. |
+
+The physical identity is the Zigbee IEEE address, found in the device connections (Hue, ZHA), the
+device identifiers (Zigbee2MQTT `zigbee2mqtt_0x…`, deCONZ) or those integrations' unique_ids.
+Lights without one, such as Matter or Wi-Fi bulbs, are only matched by device. The address is
+recorded for every light from this version on; bulbs that were already removed before upgrading
+have no address on record (unless their deleted registry entry's unique_id carries one), so carry
+those over by hand with `transfer_history`.
+
+Two lights registered together on one device — the channels of a dual controller — are not
+each other's history, so a successor must have been registered well after its predecessor.
+
+Every merge, transfer, reset, overwriting backfill or `set_values` that lowers a counter takes a
+**backup** of the ledger first (one per call, however many lights it covers), and one is taken
+daily. The newest 10 of those and the newest 7 daily ones are kept in
+`.storage/light_lifetime.backups`; restore one from Configure or with `restore_backup`. A merge
+undone this way is not made again automatically. If the ledger itself is ever missing or
+unreadable while backups exist, a repair issue says so. Records
+merged away are kept in the ledger's archive too, and listed by `list_records`.
 
 ## Using the values in automations
 
@@ -189,8 +231,37 @@ Returns a response with `updated`, `skipped`, `total_hours` and a per-entity bre
 **This recovers only what the recorder still holds** — `purge_keep_days`, which defaults to
 10. It is a partial seed, not a lifetime total, and there is no way around that: state history
 older than the purge window is gone, and lights generate no long-term statistics until this
-integration creates them. Lights that already have accumulated time are skipped, so running it
-twice will not double-count.
+integration creates them. Lights that already have counters, or have been on for longer than the
+recorder remembers, are skipped, so running it twice will not double-count. Nothing recorded
+before a light was reset, or before its history was carried to another light, is ever replayed:
+that belongs to a different bulb.
+
+### `light_lifetime.transfer_history`
+
+Carry one record's history onto another light (or an opted-in switch). The source may no longer
+exist — that is the usual case. `mode: add` (default) sums both histories and keeps the earliest
+first-seen; `mode: replace` makes the target's history the source's. The source record is
+archived, not deleted, and a backup is taken first.
+
+```yaml
+action: light_lifetime.transfer_history
+data:
+  from_entity_id: light.kitchen_fr
+  to_entity_id: light.kitchen_spot_1
+  mode: add
+```
+
+Returns the target's new totals.
+
+### `light_lifetime.list_records`
+
+Returns every ledger record with `status: live` or `dead` (removed from Home Assistant), its
+totals and any previous entity_ids, plus the archive of merged records.
+
+### `light_lifetime.list_backups` / `light_lifetime.restore_backup`
+
+`list_backups` returns the backups with their reason, time and totals. `restore_backup` with a
+`backup_id` puts that ledger back and reloads; the ledger it replaces is backed up first.
 
 ## Dashboard
 
@@ -252,7 +323,19 @@ on shutdown, and inclusion in native Home Assistant backups (`.storage` is not o
 component's exclusion list). The recorder's long-term statistics act as an independent second
 copy of the numbers, so the values are recoverable even if the ledger is lost.
 
-**Renames are followed.** If you change a light's `entity_id`, its counters move with it.
+**Renames are followed.** If you change a light's `entity_id`, its counters move with it,
+and its sensors keep their unique_id: per-light sensors are keyed on the record's *ledger id*,
+which stays with the history through renames, re-pairing and inheritance. For records that
+predate ledger ids it is the registry id the sensors were already keyed on, so upgrading
+renames nothing.
+
+**Sensors are named after the light, not its address.** A sensor created before its light had
+a device is named from the light's name, and re-attached to the device once one exists; one
+still called `sensor.0x…_on_hours` is renamed to match the device (statistics follow the rename).
+
+**New records are seeded from the recorder.** A light that starts with no record (and inherits
+none) is backfilled from whatever the recorder still holds for that entity_id, 30 seconds after
+it is first seen, unless you have reset it or set its values in the meantime.
 
 ## Brand assets
 
@@ -275,15 +358,16 @@ python3.14 -m venv .venv
 
 ### Releasing
 
-Actions → **Release** → Run workflow, and give it a version like `0.5.0`. It runs the full
-Validate workflow first — hassfest, HACS and the tests, the same checks a pull request gets —
-then bumps `manifest.json`, commits that as `Release <version>`, tags `v<version>` and creates
-the GitHub release. The manifest bump has to ride along with the tag: HACS installs from the tag,
-but Home Assistant reads the version from the manifest, so a tag without the bump ships a build
-that misreports itself.
+1. Actions → **Release PR** → Run workflow, and give it a version like `0.7.0`. It opens a pull
+   request that bumps `manifest.json`. The bump has to ride along with the tag: HACS installs from
+   the tag, but Home Assistant reads the version from the manifest.
+2. GitHub does not start checks on a pull request opened by a workflow. Close and reopen it to
+   run Validate.
+3. Merge it. The **Release** workflow then tags `v<version>` and publishes the release straight
+   away with generated notes, which can be edited afterwards.
 
-The release is created as a **draft** by default, with generated notes as a starting point —
-edit them and publish when they read the way you want. Untick *draft* to publish immediately.
+To call a release off, close the pull request without merging. If publishing fails part-way,
+run the Release workflow again from `main`; it picks up where it stopped.
 
 ## License
 

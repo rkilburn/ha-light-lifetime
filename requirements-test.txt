@@ -1,8 +1,7 @@
-# Home Assistant floor, matched to the minimum hacs.json advertises. Without
-# it pip is free to resolve pytest-homeassistant-custom-component to whatever
-# release happens to fit the interpreter, and the tests then pass against a
-# Home Assistant older than the one this integration claims to need. That is
-# how it went unnoticed that 2026.9 requires Python 3.14: the resolver quietly
-# settled on a 2026.2 release instead of failing.
+# Home Assistant floor, matched to the minimum hacs.json advertises. The test
+# plugin pins the exact Home Assistant it was built against, so both need a
+# floor: without one on the plugin, pip satisfies the first line with the newest
+# Home Assistant and then walks back to a 2020 plugin that never pinned one and
+# cannot run on this Python. 0.13.363 is the build for 2026.9.0.
 homeassistant>=2026.9.0
-pytest-homeassistant-custom-component
+pytest-homeassistant-custom-component>=0.13.363

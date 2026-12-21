@@ -343,6 +343,9 @@ Home Assistant 2026.9, the minimum this integration supports, needs **Python 3.1
 ```bash
 python3.14 -m venv .venv
 .venv/bin/pip install -r requirements-test.txt
+# Home Assistant pins its indirect dependencies only in this file:
+.venv/bin/pip install -c .venv/lib/python3.14/site-packages/homeassistant/package_constraints.txt \
+  -r requirements-test.txt
 .venv/bin/python -m pytest tests/ -v
 ```
 

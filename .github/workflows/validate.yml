@@ -8,6 +8,10 @@ on:
     - cron: "0 0 * * 1"
   workflow_dispatch:
 
+# None of these jobs writes anything; two of them run third-party actions.
+permissions:
+  contents: read
+
 jobs:
   hassfest:
     name: Hassfest
@@ -37,4 +41,11 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-test.txt
       - run: pip install -r requirements-test.txt
+      # Home Assistant does not pin its transitive dependencies in its package
+      # metadata, only in this file, so a plain install picks up releases it
+      # was never tested with (habluetooth 10 broke every test that way).
+      - name: Apply Home Assistant's own version constraints
+        run: |
+          constraints=$(python -c "import importlib.util as u, pathlib; print(pathlib.Path(u.find_spec('homeassistant').origin).parent / 'package_constraints.txt')")
+          pip install -c "$constraints" -r requirements-test.txt
       - run: pytest tests/ -v

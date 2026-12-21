@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+from typing import Any
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
@@ -58,13 +60,29 @@ BACKFILL_SCHEMA = vol.Schema(
     }
 )
 
+
+
+def _finite(value: Any) -> float:
+    """A real number. ``nan`` would pass any range check, and is stored as null."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise vol.Invalid("expected a number") from err
+    if not math.isfinite(number):
+        raise vol.Invalid("expected a finite number")
+    return number
+
+
+_HOURS = vol.All(_finite, vol.Range(min=0))
+_COUNT = vol.All(_finite, vol.Coerce(int), vol.Range(min=0))
+
 SET_VALUES_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_ENTITY_ID): _ENTITY_SELECTOR,
-        vol.Optional("on_hours"): vol.Coerce(float),
-        vol.Optional("dropouts"): vol.Coerce(int),
-        vol.Optional("turn_on_count"): vol.Coerce(int),
-        vol.Optional("turn_off_count"): vol.Coerce(int),
+        vol.Optional("on_hours"): _HOURS,
+        vol.Optional("dropouts"): _COUNT,
+        vol.Optional("turn_on_count"): _COUNT,
+        vol.Optional("turn_off_count"): _COUNT,
         vol.Optional("first_seen"): cv.datetime,
     }
 )
@@ -127,21 +145,25 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         return entity_ids
 
     async def _handle_reset(call: ServiceCall) -> None:
-        for entity_id in _verified(call):
-            for tracker in _trackers():
-                tracker.reset(entity_id)
+        entity_ids = _verified(call)
+        for tracker in _trackers():
+            with tracker.backups.batch():
+                for entity_id in entity_ids:
+                    tracker.reset(entity_id)
 
     async def _handle_set_values(call: ServiceCall) -> None:
-        for entity_id in _verified(call):
-            for tracker in _trackers():
-                tracker.set_values(
-                    entity_id,
-                    on_hours=call.data.get("on_hours"),
-                    dropouts=call.data.get("dropouts"),
-                    turn_on_count=call.data.get("turn_on_count"),
-                    turn_off_count=call.data.get("turn_off_count"),
-                    first_seen=call.data.get("first_seen"),
-                )
+        entity_ids = _verified(call)
+        for tracker in _trackers():
+            with tracker.backups.batch():
+                for entity_id in entity_ids:
+                    tracker.set_values(
+                        entity_id,
+                        on_hours=call.data.get("on_hours"),
+                        dropouts=call.data.get("dropouts"),
+                        turn_on_count=call.data.get("turn_on_count"),
+                        turn_off_count=call.data.get("turn_off_count"),
+                        first_seen=call.data.get("first_seen"),
+                    )
 
     async def _handle_backfill(call: ServiceCall) -> ServiceResponse:
         entity_ids = call.data.get(ATTR_ENTITY_ID)
@@ -281,5 +303,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload when options change."""
+    """Reload when options change, unless the tracker changed them itself."""
+    tracker: LightLifetimeTracker | None = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if tracker is not None and tracker.synced_options == dict(entry.options):
+        return
     await hass.config_entries.async_reload(entry.entry_id)

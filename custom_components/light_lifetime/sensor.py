@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -14,10 +14,13 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.device import async_entity_id_to_device
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.dispatcher import (
+    async_dispatcher_connect,
+    async_dispatcher_send,
+)
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util, slugify
 
@@ -71,17 +74,24 @@ async def async_setup_entry(
     @callback
     def _removed(entity_id: str | None) -> None:
         """Prune straight away instead of waiting for the next reload."""
-        gone = set()
-        if entity_id is not None:
-            known.discard(entity_id)
-            gone.add(entity_id)
         # Deferred one loop turn: a device removal also updates every entity
         # still attached to it -- these sensors included -- and those updates
         # are already queued. Removing the sensors first would leave each
         # update looking for a registry entry that no longer exists.
-        hass.loop.call_soon(
-            lambda: _async_remove_orphans(hass, entry, tracker, keys, gone=gone)
-        )
+        hass.loop.call_soon(_prune, entity_id)
+
+    @callback
+    def _prune(entity_id: str | None) -> None:
+        gone = set()
+        if entity_id is not None:
+            if tracker.should_track(entity_id):
+                # Recreated in the meantime. The new light continues the same
+                # record, so its sensors stay and only need re-attaching.
+                async_dispatcher_send(hass, SIGNAL_SOURCE_CHANGED, entity_id)
+            else:
+                known.discard(entity_id)
+                gone.add(entity_id)
+        _async_remove_orphans(hass, entry, tracker, keys, gone=gone)
 
     @callback
     def _renamed(old_id: str, new_id: str) -> None:
@@ -208,6 +218,15 @@ def _async_remove_orphans(
         if key not in keys:
             registry.async_remove(sensor.entity_id)
             _LOGGER.debug("Removed %s; %s is not exposed", sensor.entity_id, key)
+        elif (
+            hass.state is not CoreState.running
+            and source_entity_id not in gone
+            and registry.async_get(source_entity_id) is None
+            and "." in source_id
+        ):
+            # An unregistered (YAML) light has no state until its platform has
+            # set up, which can be after this. Judged again once started.
+            continue
         elif source_entity_id in gone or not tracker.should_track(source_entity_id):
             registry.async_remove(sensor.entity_id)
             _LOGGER.debug(
@@ -473,7 +492,9 @@ class LightAgeSensor(LightLifetimeSensorBase):
         first_seen = self._tracker.first_seen(self._source_entity_id)
         if first_seen is None:
             return None
-        return round((dt_util.utcnow() - first_seen).total_seconds() / 3600.0, 2)
+        # Whole hours: a finer value would write a new row to the recorder on
+        # every five-minute refresh, for every light, and say nothing more.
+        return float((dt_util.utcnow() - first_seen) // timedelta(hours=1))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

@@ -55,6 +55,8 @@ DEFAULT_COUNT_DOWNTIME: Final = False
 # Hue exposes Rooms and Zones as light entities backed by a device; counting
 # them double-counts every member bulb's on-time.
 AGGREGATE_MODELS: Final = frozenset({"room", "zone"})
+# (manufacturer, model) pairs, where the model alone is too generic to go by.
+AGGREGATE_DEVICES: Final = frozenset({("zigbee2mqtt", "group")})
 # Integrations whose light entities are purely aggregates of other lights.
 AGGREGATE_PLATFORMS: Final = frozenset({"group", "light_group", "switch_as_x"})
 
@@ -82,6 +84,9 @@ ATTR_DEVICE_ID: Final = "device_id"
 ATTR_IEEE: Final = "ieee"
 ATTR_PREVIOUS_IDS: Final = "previous_entity_ids"
 ATTR_MERGED_FROM: Final = "merged_from"
+# Registry ids of entities this record must never be merged into on its own:
+# the match was ambiguous, or the person undid it by restoring a backup.
+ATTR_NO_INHERIT: Final = "no_auto_inherit"
 
 # Counters summed when two records are merged.
 COUNTER_KEYS: Final = (
@@ -125,8 +130,14 @@ SIGNAL_SOURCE_CHANGED: Final = f"{DOMAIN}_source_changed"
 # Rolling ledger backups, kept in their own .storage file.
 BACKUP_STORAGE_KEY: Final = f"{DOMAIN}.backups"
 BACKUP_STORAGE_VERSION: Final = 1
+# Kept separately, so that a burst of operations -- migrating forty bulbs takes
+# forty merges -- cannot push out the state from before it started.
 BACKUP_KEEP: Final = 10
+BACKUP_KEEP_DAILY: Final = 7
+BACKUP_REASON_DAILY: Final = "daily"
 BACKUP_DAILY_SECONDS: Final = 86400
+
+ISSUE_LEDGER_MISSING: Final = "ledger_missing"
 
 MERGE_ADD: Final = "add"
 MERGE_REPLACE: Final = "replace"

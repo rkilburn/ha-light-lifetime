@@ -6,12 +6,15 @@ bridge to Zigbee2MQTT or ZHA, changes both. The bulb's IEEE address does not:
 every Zigbee integration exposes it somewhere -- in the device identifiers
 (Zigbee2MQTT ``zigbee2mqtt_0x...``, ZHA, deCONZ), the device connections
 (``("zigbee", "00:17:88:...")``) or the entity's own unique_id.
+
+Only those places are read. Sixteen hex digits anywhere else are not an address:
+a Matter identifier, for one, starts with an id shared by every Matter device in
+the house, and reading it as an address makes them all the same bulb.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -39,11 +42,22 @@ def normalize_ieee(text: Any) -> str | None:
     return None
 
 
-def _first_ieee(values: Iterable[Any]) -> str | None:
-    for value in values:
-        found = normalize_ieee(value)
-        if found:
-            return found
+# Kinds of device connection that carry a radio address. Some bridges file the
+# Zigbee address under "mac"; an ordinary six-octet MAC is too short to match.
+_CONNECTIONS = frozenset({dr.CONNECTION_ZIGBEE, dr.CONNECTION_NETWORK_MAC})
+# Integrations that put the bulb's address in identifiers and unique_ids.
+_ZIGBEE_INTEGRATIONS = frozenset({"zha", "deconz"})
+# MQTT carries every kind of device, so only Zigbee2MQTT's own format counts.
+_MQTT_RE = re.compile(r"^(?:zigbee2mqtt_)?(0x[0-9a-f]{16})(?![0-9a-f])", re.IGNORECASE)
+
+
+def _ieee_from(integration: str, value: Any) -> str | None:
+    """The address in an identifier or unique_id, if that integration uses one."""
+    if integration in _ZIGBEE_INTEGRATIONS:
+        return normalize_ieee(value)
+    if integration == "mqtt" and isinstance(value, str):
+        match = _MQTT_RE.match(value)
+        return normalize_ieee(match.group(1)) if match else None
     return None
 
 
@@ -56,13 +70,15 @@ def ieee_for_entity(hass: HomeAssistant, entity_id: str) -> str | None:
         device = dr.async_get(hass).async_get(entry.device_id)
         if device is not None:
             # Connections first: ("zigbee", "00:17:88:...") is unambiguous.
-            found = _first_ieee(value for _kind, value in device.connections)
-            if found:
-                return found
-            found = _first_ieee(value for _dom, value in device.identifiers)
-            if found:
-                return found
-    return normalize_ieee(entry.unique_id)
+            for kind, value in device.connections:
+                if kind in _CONNECTIONS and (found := normalize_ieee(value)):
+                    return found
+            # Identifiers are pairs by convention, but not every integration
+            # sticks to it.
+            for identifier in device.identifiers:
+                if len(identifier) == 2 and (found := _ieee_from(*identifier)):
+                    return found
+    return _ieee_from(entry.platform, entry.unique_id)
 
 
 def ieee_for_deleted_entity(hass: HomeAssistant, entity_id: str) -> str | None:
@@ -75,7 +91,7 @@ def ieee_for_deleted_entity(hass: HomeAssistant, entity_id: str) -> str | None:
     registry = er.async_get(hass)
     for deleted in registry.deleted_entities.values():
         if deleted.entity_id == entity_id:
-            found = normalize_ieee(deleted.unique_id)
+            found = _ieee_from(deleted.platform, deleted.unique_id)
             if found:
                 return found
     return None

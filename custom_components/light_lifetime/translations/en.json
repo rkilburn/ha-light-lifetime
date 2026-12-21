@@ -350,5 +350,11 @@
     "unknown_backup": {
       "message": "There is no ledger backup with id {backup_id}."
     }
+  },
+  "issues": {
+    "ledger_missing": {
+      "title": "Light Lifetime could not read its history",
+      "description": "The ledger that holds every light's hours is missing or unreadable, so counting has started again from zero.\n\nThe newest backup is from {created} UTC and holds {records} records with {hours} hours in total. To put it back, open Light Lifetime, choose Configure, then Restore a ledger backup.\n\nIf you meant to start again, you can ignore this."
+    }
   }
 }

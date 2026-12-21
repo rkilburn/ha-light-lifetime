@@ -18,6 +18,8 @@ on:
 jobs:
   release:
     name: Tag and publish
+    # A manual run can be started from any branch; only main is released.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -28,16 +30,19 @@ jobs:
           # and history for the generated release notes.
           fetch-depth: 0
 
-      # Keyed on "is there a tag for the manifest version" rather than on
+      # Keyed on "is there a release for the manifest version" rather than on
       # diffing the commit, so a re-run after a partial failure picks up where
-      # it left off instead of double-releasing or refusing.
+      # it left off instead of double-releasing or refusing. The tag alone is
+      # not enough: it is pushed first, so it exists when publishing failed.
       - name: Work out whether there is anything to release
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(python3 -c "import json; print(json.load(open('custom_components/light_lifetime/manifest.json'))['version'])")
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-            echo "v$version is already tagged; nothing to do."
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is already released; nothing to do."
             echo "release=false" >> "$GITHUB_OUTPUT"
           else
             echo "release=true" >> "$GITHUB_OUTPUT"
@@ -48,6 +53,10 @@ jobs:
         env:
           VERSION: ${{ steps.check.outputs.version }}
         run: |
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "v$VERSION is already tagged; publishing it."
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "v$VERSION" -m "Release $VERSION"
